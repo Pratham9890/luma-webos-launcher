@@ -2368,10 +2368,29 @@ fn run() -> Result<(), String> {
     // have fewer configurations, so retain a usable non-MSAA fallback.
     // A 4K 4x-MSAA color buffer is too expensive on C1/Mali-G51.
     // Glyphs still use native vector outlines and shader fringe AA at 1:1 resolution.
-    let sample_options: &[u8] = if webos && requested.is_4k() {
-        &[0]
+    // On webOS 5/older Mali hardware, 2x MSAA is the default and single-sample
+    // shader AA is one flat-file override away (`msaa.txt` = 0, 2 or 4).
+    let msaa_override = if webos {
+        std::fs::read_to_string("/media/developer/com.denisefremov.luma/msaa.txt")
+            .ok()
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|value| matches!(value, 0 | 2 | 4))
     } else {
-        &[4, 2, 0]
+        None
+    };
+    const MSAA_4X: &[u8] = &[4, 2, 0];
+    const MSAA_2X: &[u8] = &[2, 0];
+    const MSAA_OFF: &[u8] = &[0];
+    let sample_options: &[u8] = if webos && requested.is_4k() {
+        MSAA_OFF
+    } else if webos {
+        match msaa_override.unwrap_or(2) {
+            0 => MSAA_OFF,
+            4 => MSAA_4X,
+            _ => MSAA_2X,
+        }
+    } else {
+        MSAA_4X
     };
     for &samples in sample_options {
         attributes.set_multisample_buffers(u8::from(samples > 0));
