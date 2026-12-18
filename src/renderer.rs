@@ -2267,7 +2267,7 @@ impl Renderer {
                         ]
                     });
                     scissor(match (clip, damage) {
-                        (Some(a), Some(b)) => Some(intersect_pixels(a, b)),
+                        (Some(a), Some(b)) => Some(Self::intersect_pixels(a, b)),
                         (a, b) => a.or(b),
                     });
                     match &batch.kind {
