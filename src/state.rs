@@ -5140,7 +5140,7 @@ impl State {
         }
     }
 
-    fn ambient_animating(&self) -> bool {
+    pub fn ambient_animating(&self) -> bool {
         self.ambient.is_some_and(|(_, start)| {
             Instant::now() < start
                 || start.elapsed().as_secs_f32()

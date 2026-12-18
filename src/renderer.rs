@@ -368,6 +368,20 @@ pub struct Renderer {
     program: GLuint,
     vector_program: GLuint,
     text_program: GLuint,
+    paint_u_aa: GLint,
+    paint_u_texture: GLint,
+    paint_u_edge_fade: GLint,
+    paint_u_round_clip: GLint,
+    paint_u_round_radius: GLint,
+    vector_u_edge_fade: GLint,
+    vector_u_transform: GLint,
+    vector_u_pixel_scale: GLint,
+    vector_u_tint: GLint,
+    text_u_edge_fade: GLint,
+    text_u_transform: GLint,
+    text_u_pixel_scale: GLint,
+    text_u_tint: GLint,
+    text_u_fringe: GLint,
     buffer: GLuint,
     vao: GLuint,
     white: Texture,
@@ -505,10 +519,41 @@ impl Renderer {
             gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
         }
         let white = texture(1, 1, &[255; 4]);
+        let uniform = |program: GLuint, name: &CStr| unsafe {
+            gl::GetUniformLocation(program, name.as_ptr())
+        };
+        let paint_u_aa = uniform(program, c"u_aa");
+        let paint_u_texture = uniform(program, c"u_texture");
+        let paint_u_edge_fade = uniform(program, c"u_edge_fade");
+        let paint_u_round_clip = uniform(program, c"u_round_clip");
+        let paint_u_round_radius = uniform(program, c"u_round_radius");
+        let vector_u_edge_fade = uniform(vector_program, c"u_edge_fade");
+        let vector_u_transform = uniform(vector_program, c"u_transform");
+        let vector_u_pixel_scale = uniform(vector_program, c"u_pixel_scale");
+        let vector_u_tint = uniform(vector_program, c"u_tint");
+        let text_u_edge_fade = uniform(text_program, c"u_edge_fade");
+        let text_u_transform = uniform(text_program, c"u_transform");
+        let text_u_pixel_scale = uniform(text_program, c"u_pixel_scale");
+        let text_u_tint = uniform(text_program, c"u_tint");
+        let text_u_fringe = uniform(text_program, c"u_fringe");
         Ok(Self {
             program,
             vector_program,
             text_program,
+            paint_u_aa,
+            paint_u_texture,
+            paint_u_edge_fade,
+            paint_u_round_clip,
+            paint_u_round_radius,
+            vector_u_edge_fade,
+            vector_u_transform,
+            vector_u_pixel_scale,
+            vector_u_tint,
+            text_u_edge_fade,
+            text_u_transform,
+            text_u_pixel_scale,
+            text_u_tint,
+            text_u_fringe,
             buffer,
             vao,
             white,
@@ -1260,10 +1305,8 @@ impl Renderer {
             None => tint,
         };
         let frame = self.frame;
-        let entry = self
-            .textures
-            .entry(path.clone())
-            .or_insert_with(|| match open_image(&path) {
+        if !self.textures.contains_key(&path) {
+            let uploaded = match open_image(&path) {
                 Ok(image) => {
                     let image = image.into_rgba8();
                     Some(texture(image.width(), image.height(), image.as_raw()))
@@ -1272,8 +1315,10 @@ impl Renderer {
                     eprintln!("Artwork {path}: {error}");
                     None
                 }
-            });
-        let Some(texture) = entry else {
+            };
+            self.textures.insert(path.clone(), uploaded);
+        }
+        let Some(Some(texture)) = self.textures.get_mut(&path) else {
             self.stats.missing_images += 1;
             return;
         };
@@ -1316,6 +1361,12 @@ impl Renderer {
             }
             self.textures.insert(path, uploaded);
         }
+    }
+
+    /// Stop protecting wallpaper-clip stills after leaving the video wallpaper
+    /// background so the 48 MiB texture budget can evict them normally.
+    pub fn clear_pinned_stills(&mut self) {
+        self.stills.pinned.clear();
     }
 
     /// Keep these clip stills decoded and resident: the current clip and the
@@ -1501,16 +1552,17 @@ impl Renderer {
         if rect.w <= 0. || rect.h <= 0. {
             return;
         }
-        let mesh = self.vectors.entry(path.into()).or_insert_with(|| {
-            match vector::Mesh::load(Path::new(path)) {
+        if !self.vectors.contains_key(path) {
+            let loaded = match vector::Mesh::load(Path::new(path)) {
                 Ok(mesh) => Some(mesh),
                 Err(error) => {
                     eprintln!("{error}");
                     None
                 }
-            }
-        });
-        let Some(mesh) = mesh else {
+            };
+            self.vectors.insert(path.to_owned(), loaded);
+        }
+        let Some(mesh) = self.vectors.get(path).and_then(Option::as_ref) else {
             self.stats.missing_images += 1;
             return;
         };
@@ -1675,28 +1727,10 @@ impl Renderer {
         }
         unsafe {
             gl::UseProgram(self.program);
-            gl::Uniform1i(
-                gl::GetUniformLocation(self.program, c"u_texture".as_ptr()),
-                0,
-            );
-            gl::Uniform4f(
-                gl::GetUniformLocation(self.program, c"u_edge_fade".as_ptr()),
-                0.,
-                0.,
-                0.,
-                0.,
-            );
-            gl::Uniform4f(
-                gl::GetUniformLocation(self.program, c"u_round_clip".as_ptr()),
-                0.,
-                0.,
-                0.,
-                0.,
-            );
-            gl::Uniform1f(
-                gl::GetUniformLocation(self.program, c"u_aa".as_ptr()),
-                0.425,
-            );
+            gl::Uniform1i(self.paint_u_texture, 0);
+            gl::Uniform4f(self.paint_u_edge_fade, 0., 0., 0., 0.);
+            gl::Uniform4f(self.paint_u_round_clip, 0., 0., 0., 0.);
+            gl::Uniform1f(self.paint_u_aa, 0.425);
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, self.effects_texture);
             gl::BindBuffer(gl::ARRAY_BUFFER, self.buffer);
@@ -2052,14 +2086,8 @@ impl Renderer {
                     gl::DYNAMIC_DRAW,
                 );
                 gl::UseProgram(self.program);
-                gl::Uniform1f(
-                    gl::GetUniformLocation(self.program, c"u_aa".as_ptr()),
-                    0.85 / pixel_scale.max(0.01),
-                );
-                gl::Uniform1i(
-                    gl::GetUniformLocation(self.program, c"u_texture".as_ptr()),
-                    0,
-                );
+                gl::Uniform1f(self.paint_u_aa, 0.85 / pixel_scale.max(0.01));
+                gl::Uniform1i(self.paint_u_texture, 0);
                 gl::ActiveTexture(gl::TEXTURE0);
                 let mut paint_bound = false;
                 let mut current_fade = None;
@@ -2094,31 +2122,26 @@ impl Renderer {
                         // The same cheap alpha mask applies to shapes, textures,
                         // icons and text; the unmasked wallpaper remains beneath.
                         let fade = batch.fade.unwrap_or([0., 0., 0., 0.]);
-                        for program in [self.program, self.vector_program, self.text_program] {
+                        for (program, location) in [
+                            (self.program, self.paint_u_edge_fade),
+                            (self.vector_program, self.vector_u_edge_fade),
+                            (self.text_program, self.text_u_edge_fade),
+                        ] {
                             gl::UseProgram(program);
-                            gl::Uniform4f(
-                                gl::GetUniformLocation(program, c"u_edge_fade".as_ptr()),
-                                fade[0],
-                                fade[1],
-                                fade[2],
-                                fade[3],
-                            );
+                            gl::Uniform4f(location, fade[0], fade[1], fade[2], fade[3]);
                         }
                         let (round, radius) = batch
                             .round
                             .map_or(([0.; 4], 0.), |(r, radius)| ([r.x, r.y, r.w, r.h], radius));
                         gl::UseProgram(self.program);
                         gl::Uniform4f(
-                            gl::GetUniformLocation(self.program, c"u_round_clip".as_ptr()),
+                            self.paint_u_round_clip,
                             round[0],
                             round[1],
                             round[2],
                             round[3],
                         );
-                        gl::Uniform1f(
-                            gl::GetUniformLocation(self.program, c"u_round_radius".as_ptr()),
-                            radius,
-                        );
+                        gl::Uniform1f(self.paint_u_round_radius, radius);
                         current_fade = Some((batch.fade, batch.round));
                         paint_bound = false;
                     }
@@ -2314,16 +2337,19 @@ impl Renderer {
         let viewport = self.stats.viewport;
         unsafe {
             gl::UseProgram(program);
-            if program == self.text_program {
+            let (u_transform, u_pixel_scale, u_tint) = if program == self.text_program {
                 gl::Uniform1f(
-                    gl::GetUniformLocation(program, c"u_fringe".as_ptr()),
+                    self.text_u_fringe,
                     if self.stats.multisample_samples > 1 {
                         0.
                     } else {
                         0.5
                     },
                 );
-            }
+                (self.text_u_transform, self.text_u_pixel_scale, self.text_u_tint)
+            } else {
+                (self.vector_u_transform, self.vector_u_pixel_scale, self.vector_u_tint)
+            };
             gl::BindBuffer(gl::ARRAY_BUFFER, mesh.buffer);
             gl::DisableVertexAttribArray(4);
             let mut offset = 0;
@@ -2339,25 +2365,13 @@ impl Renderer {
                 );
                 offset += size as usize;
             }
-            gl::Uniform4f(
-                gl::GetUniformLocation(program, c"u_transform".as_ptr()),
-                transform[0],
-                transform[1],
-                transform[2],
-                transform[3],
-            );
+            gl::Uniform4f(u_transform, transform[0], transform[1], transform[2], transform[3]);
             gl::Uniform2f(
-                gl::GetUniformLocation(program, c"u_pixel_scale".as_ptr()),
+                u_pixel_scale,
                 viewport.width as f32 / 1920.,
                 viewport.height as f32 / 1080.,
             );
-            gl::Uniform4f(
-                gl::GetUniformLocation(program, c"u_tint".as_ptr()),
-                tint[0],
-                tint[1],
-                tint[2],
-                tint[3],
-            );
+            gl::Uniform4f(u_tint, tint[0], tint[1], tint[2], tint[3]);
             gl::DrawArrays(gl::TRIANGLES, 0, mesh.vertices);
         }
     }

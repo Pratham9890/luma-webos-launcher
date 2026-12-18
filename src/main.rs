@@ -2384,7 +2384,9 @@ fn run() -> Result<(), String> {
     } else {
         MSAA_4X
     };
+    let mut requested_samples = sample_options[0];
     for &samples in sample_options {
+        requested_samples = samples;
         attributes.set_multisample_buffers(u8::from(samples > 0));
         attributes.set_multisample_samples(samples);
         match create_window() {
@@ -2406,13 +2408,13 @@ fn run() -> Result<(), String> {
         gl::GetIntegerv(gl::SAMPLES, &mut samples);
         gl::GetIntegerv(0x0D55, &mut alpha_bits);
     }
-    eprintln!("Luma GL: {samples} samples, {alpha_bits} alpha bits");
+    eprintln!("Luma GL: {samples} samples (asked {requested_samples}), alpha {alpha_bits} bits");
     if webos {
         let _ = std::fs::write(
             "/media/developer/com.denisefremov.luma/luma-egl.txt",
             format!(
-                "window={}x{} samples={} alpha_bits={}\n",
-                requested.width, requested.height, samples, alpha_bits
+                "window={}x{} samples={} requested_samples={} alpha_bits={}\n",
+                requested.width, requested.height, samples, requested_samples, alpha_bits
             ),
         );
     }
@@ -2467,10 +2469,10 @@ fn run() -> Result<(), String> {
     let mut signals_at = Instant::now();
     let mut retry_at = Instant::now();
     let mut signals_pending = false;
-    let initial_nav =
-        view::navigation_for(&assets, state.preferences.language, state.show_smart_tab());
-    let mut pill = initial_nav.items[0].x;
-    let mut pill_width = initial_nav.items[0].w;
+    let mut navigation_key = (state.preferences.language, state.show_smart_tab());
+    let mut navigation = view::navigation_for(&assets, navigation_key.0, navigation_key.1);
+    let mut pill = navigation.items[0].x;
+    let mut pill_width = navigation.items[0].w;
     let mut last_frame = Instant::now();
     let mut last_sky_frame = Instant::now();
     let mut last_art_frame = Instant::now();
@@ -2484,6 +2486,7 @@ fn run() -> Result<(), String> {
     let video_init_after = Instant::now() + Duration::from_secs(2);
     let mut video_diag_count = 0usize;
     let mut still_preload_key = None;
+    let mut stills_active = state.preferences.background == "video";
     #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
     let mut aerial_player = if webos {
         match hw_wallpaper::Player::new() {
@@ -2713,7 +2716,15 @@ fn run() -> Result<(), String> {
         }
         // Decode the stills a swap can show next ahead of time, off the GL
         // thread, so Next Video and the automatic swap never stall a frame.
-        if state.preferences.background == "video" {
+        let video_background = state.preferences.background == "video";
+        if video_background != stills_active {
+            stills_active = video_background;
+            still_preload_key = None;
+            if !video_background {
+                renderer.clear_pinned_stills();
+            }
+        }
+        if video_background {
             let prefs = &state.preferences;
             let key = (
                 prefs.video_index,
@@ -3722,10 +3733,14 @@ fn run() -> Result<(), String> {
         }
         // NOPE sky animates at up to 30fps, only on a visible Home.
         // Prefer video decoding and remote navigation over decorative weather.
+        // A settled ambient/screensaver Home has flown the weather widget away,
+        // so drawing its sky would be hidden work.
+        let ambient_settled = state.ambient_on() && !state.ambient_animating();
         let sky_running = visible
             && state.page == state::Page::Home
             && state.preferences.show_weather
-            && !state.preferences.reduced_motion;
+            && !state.preferences.reduced_motion
+            && !ambient_settled;
         // Settings illustrations redraw at display rate (VSync paces them).
         // They never count as transient animation, so they cannot trigger
         // the Auto resolution downgrade.
@@ -3783,8 +3798,11 @@ fn run() -> Result<(), String> {
         assets.active_text.set(state.preferences.text_font);
         assets.heading_pct.set(state.preferences.heading_size_pct);
         assets.text_pct.set(state.preferences.text_size_pct);
-        let navigation =
-            view::navigation_for(&assets, state.preferences.language, state.show_smart_tab());
+        let nav_key = (state.preferences.language, state.show_smart_tab());
+        if nav_key != navigation_key {
+            navigation_key = nav_key;
+            navigation = view::navigation_for(&assets, nav_key.0, nav_key.1);
+        }
         let target = navigation.items[state.page_index()].x;
         let target_width = navigation.items[state.page_index()].w;
         if state.preferences.reduced_motion
@@ -4011,14 +4029,15 @@ fn run() -> Result<(), String> {
         } else if pill != target
             || pill_width != target_width
             || state.animating()
+            || state.ambient_animating()
             || edge_moving
             || options.profile_frames.is_some()
         {
             0
         } else if art_running {
-            15
+            wake_in(Duration::from_millis(15), last_art_frame)
         } else if sky_running {
-            33
+            wake_in(Duration::from_millis(33), last_sky_frame)
         } else if press.is_some()
             || options.frames.is_some()
             || assets.artwork.pending()
@@ -4075,6 +4094,11 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Milliseconds until the next periodic animation frame is due.
+fn wake_in(interval: Duration, since: Instant) -> u32 {
+    interval.saturating_sub(since.elapsed()).as_millis() as u32
 }
 
 fn pointer_position(window: &sdl2::video::Window, x: i32, y: i32) -> Option<(f32, f32)> {
