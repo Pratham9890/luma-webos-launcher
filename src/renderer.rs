@@ -296,6 +296,8 @@ pub struct RenderStats {
     pub high_resolution_wallpaper: bool,
     pub draw_calls: usize,
     pub cpu_submission_ms: f64,
+    /// Share of the drawable redrawn in the last frame (1 without partial redraw).
+    pub redrawn_fraction: f64,
     /// Part of `cpu_submission_ms` spent turning commands into vertices
     /// (tessellation, image decode and upload), before any GL draw.
     pub build_ms: f64,
@@ -328,6 +330,7 @@ impl RenderStats {
             high_resolution_wallpaper: false,
             draw_calls: 0,
             cpu_submission_ms: 0.,
+            redrawn_fraction: 1.,
             build_ms: 0.,
             cached_effect: false,
             effect_render_ms: 0.,
@@ -717,6 +720,21 @@ impl Renderer {
             Ramp::Vertical(color, color),
             texture,
         );
+    }
+
+    /// Square images skip the rounded-rectangle distance field: a negative radius selects the
+    /// shader's plain texture path. Per pixel that field cost as much as the rest of the Home
+    /// scene on a webOS 5 Mali for the full-screen wallpaper.
+    fn plain_radius(radius: f32) -> f32 {
+        if radius > 0. { radius } else { -1. }
+    }
+
+    fn intersect_pixels(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+        let x = a[0].max(b[0]);
+        let y = a[1].max(b[1]);
+        let right = (a[0] + a[2]).min(b[0] + b[2]);
+        let top = (a[1] + a[3]).min(b[1] + b[3]);
+        [x, y, (right - x).max(0), (top - y).max(0)]
     }
 
     fn gradient_quad(
@@ -1340,7 +1358,7 @@ impl Renderer {
         } else {
             [0., 0., 1., 1.]
         };
-        self.quad(rect, uv, radius, 0., tint, id);
+        self.quad(rect, uv, Self::plain_radius(radius), 0., tint, id);
     }
 
     fn upload_posters(&mut self) {
@@ -1503,8 +1521,9 @@ impl Renderer {
             (rect.x + rect.w) / 1920.,
             (rect.y + rect.h) / 1080.,
         ];
+        let plain_radius = Self::plain_radius(radius);
         let Some(fill) = fill else {
-            self.quad(rect, uv, radius, 0., tint, plain_id);
+            self.quad(rect, uv, plain_radius, 0., tint, plain_id);
             return;
         };
         // A baked plate stores frost * tint * (1 - a) + fill * a, exactly
@@ -1523,8 +1542,15 @@ impl Renderer {
         if !self.textures.contains_key(&baked_key) {
             let Some(pixels) = self.frost_pixels.get(source) else {
                 // No CPU copy (yet): the two original layers.
-                self.quad(rect, uv, radius, 0., tint, plain_id);
-                self.quad(rect, [0., 0., 1., 1.], radius, 0., fill, self.white.id);
+                self.quad(rect, uv, plain_radius, 0., tint, plain_id);
+                self.quad(
+                    rect,
+                    [0., 0., 1., 1.],
+                    plain_radius,
+                    0.,
+                    fill,
+                    self.white.id,
+                );
                 return;
             };
             let mut baked = pixels.clone();
@@ -1545,7 +1571,7 @@ impl Renderer {
         };
         baked.frame = frame;
         let id = baked.id;
-        self.quad(rect, uv, radius, 0., [1.; 4], id);
+        self.quad(rect, uv, plain_radius, 0., [1.; 4], id);
     }
 
     fn vector_image(&mut self, path: &str, mut rect: Rect, contain: bool, tint: Color) {
@@ -1624,7 +1650,7 @@ impl Renderer {
         self.quad(
             Rect::new(rect.x + (rect.w - w) / 2., rect.y + (rect.h - h) / 2., w, h),
             [0., 0., 1., 1.],
-            0.,
+            -1.,
             0.,
             tint,
             id,
@@ -1779,9 +1805,54 @@ impl Renderer {
         }
     }
 
-    pub fn render(&mut self, commands: &[Draw], width: u32, height: u32, video: bool) {
+    /// A logical damage rect in drawable pixels ([x, y, width, height], origin bottom-left),
+    /// grown to whole pixels.
+    pub fn damage_pixels(rect: Rect, width: u32, height: u32) -> [i32; 4] {
+        let viewport = Viewport::new(Size::new(width, height));
+        let sx = viewport.width as f32 / 1920.;
+        let sy = viewport.height as f32 / 1080.;
+        let x0 = (viewport.x as f32 + rect.x.max(0.) * sx).floor() as i32;
+        let x1 = (viewport.x as f32 + (rect.x + rect.w).min(1920.) * sx).ceil() as i32;
+        let y0 = (viewport.y as f32 + (1080. - (rect.y + rect.h).min(1080.)) * sy).floor() as i32;
+        let y1 = (viewport.y as f32 + (1080. - rect.y.max(0.)) * sy).ceil() as i32;
+        if x1 <= x0 || y1 <= y0 {
+            // No change still names, clears and redraws one pixel inside the drawable. An empty
+            // or off-surface region left the driver nothing to preserve: Mali presented black.
+            return [viewport.x, viewport.y, 1, 1];
+        }
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+
+    /// The logical area drawable pixels from `damage_pixels` cover. Grown to whole pixels it
+    /// can exceed the original logical damage; commands are culled against this area, so none
+    /// that paints into the cleared pixels is skipped.
+    pub fn damage_area(pixels: [i32; 4], width: u32, height: u32) -> Rect {
+        let viewport = Viewport::new(Size::new(width, height));
+        let sx = viewport.width as f32 / 1920.;
+        let sy = viewport.height as f32 / 1080.;
+        let [x, y, w, h] = pixels;
+        Rect::new(
+            (x - viewport.x) as f32 / sx,
+            1080. - (y + h - viewport.y) as f32 / sy,
+            w as f32 / sx,
+            h as f32 / sy,
+        )
+    }
+
+    pub fn render(
+        &mut self,
+        commands: &[Draw],
+        width: u32,
+        height: u32,
+        video: bool,
+        damage: Option<[i32; 4]>,
+    ) {
+        let area = damage.map(|pixels| Self::damage_area(pixels, width, height));
         let started = Instant::now();
         self.stats = RenderStats::new(Size::new(width, height));
+        if let Some([_, _, w, h]) = damage {
+            self.stats.redrawn_fraction = f64::from(w * h) / f64::from((width * height).max(1));
+        }
         // Captures can bind a single-sample FBO even when the actual TV window
         // is multisampled, so query the active target rather than assume.
         let mut samples = 0;
@@ -1823,8 +1894,8 @@ impl Renderer {
             // Only artwork already uploaded counts: a missing or still
             // loading photo draws nothing, and must not uncover a hole.
             opaque_covers(commands, |path| {
-                if let Some(source) = opaque_frost(path) {
-                    return matches!(self.textures.get(&format!("{source}#frost")), Some(Some(_)));
+                if opaque_frost(path).is_some() {
+                    return matches!(self.textures.get(path), Some(Some(_)));
                 }
                 let path = self.artwork_variants.get(path).map_or(path, String::as_str);
                 matches!(self.textures.get(path), Some(Some(_)))
@@ -1833,6 +1904,20 @@ impl Renderer {
         let mut merged_next = false;
         for (index, command) in commands.iter().enumerate() {
             if std::mem::take(&mut merged_next) {
+                continue;
+            }
+            // Outside the damage the scissor would discard it anyway; skip its layout too.
+            if let Some(area) = area
+                && let Some(bounds) = crate::damage::bounds(command)
+                && !crate::damage::intersects(area, bounds)
+            {
+                continue;
+            }
+            // Likewise outside the clip, e.g. list rows scrolled out of view: the scissor
+            // discards their pixels, but submitting them still costs CPU time per draw.
+            if let (Some(clip), Some(bounds)) = (self.clip, crate::damage::bounds(command))
+                && !crate::damage::intersects(clip.inset(-2.), bounds)
+            {
                 continue;
             }
             // Paint of this command under a later opaque cover is overwritten
@@ -2042,6 +2127,24 @@ impl Renderer {
         let mut original_fbo = 0;
         self.stats.effect_render_ms = 0.;
         self.stats.crisp_render_ms = 0.;
+        // Only changes reach the driver: each state call costs real time on the TV.
+        let mut scissor_state: Option<Option<[i32; 4]>> = None;
+        let mut scissor = |area: Option<[i32; 4]>| unsafe {
+            if scissor_state == Some(area) {
+                return;
+            }
+            let enabled = scissor_state.flatten().is_some();
+            scissor_state = Some(area);
+            match area {
+                Some([x, y, w, h]) => {
+                    if !enabled {
+                        gl::Enable(gl::SCISSOR_TEST);
+                    }
+                    gl::Scissor(x, y, w.max(0), h.max(0));
+                }
+                None => gl::Disable(gl::SCISSOR_TEST),
+            }
+        };
         unsafe {
             gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut original_fbo);
             // Three ordered stages preserve the wallpaper -> glass -> text z-order.
@@ -2061,6 +2164,7 @@ impl Renderer {
                 } else {
                     gl::BindFramebuffer(gl::FRAMEBUFFER, original_fbo as u32);
                     gl::Viewport(0, 0, width as i32, height as i32);
+                    scissor(damage);
                     if !hybrid || pass == 0 {
                         if video {
                             gl::ClearColor(0., 0., 0., 0.);
@@ -2090,6 +2194,7 @@ impl Renderer {
                 gl::Uniform1i(self.paint_u_texture, 0);
                 gl::ActiveTexture(gl::TEXTURE0);
                 let mut paint_bound = false;
+                let mut mesh_buffer = 0u32;
                 let mut current_fade = None;
                 for batch in &self.batches {
                     if hybrid {
@@ -2122,14 +2227,22 @@ impl Renderer {
                         // The same cheap alpha mask applies to shapes, textures,
                         // icons and text; the unmasked wallpaper remains beneath.
                         let fade = batch.fade.unwrap_or([0., 0., 0., 0.]);
-                        for (program, location) in [
-                            (self.program, self.paint_u_edge_fade),
-                            (self.vector_program, self.vector_u_edge_fade),
-                            (self.text_program, self.text_u_edge_fade),
-                        ] {
-                            gl::UseProgram(program);
-                            gl::Uniform4f(location, fade[0], fade[1], fade[2], fade[3]);
-                        }
+                        let vw = self.stats.viewport.width as f32 / 1920.;
+                        let vh = self.stats.viewport.height as f32 / 1080.;
+                        let fringe = if self.stats.multisample_samples > 1 {
+                            0.
+                        } else {
+                            0.5
+                        };
+                        gl::UseProgram(self.program);
+                        gl::Uniform4f(self.paint_u_edge_fade, fade[0], fade[1], fade[2], fade[3]);
+                        gl::UseProgram(self.vector_program);
+                        gl::Uniform4f(self.vector_u_edge_fade, fade[0], fade[1], fade[2], fade[3]);
+                        gl::Uniform2f(self.vector_u_pixel_scale, vw, vh);
+                        gl::UseProgram(self.text_program);
+                        gl::Uniform4f(self.text_u_edge_fade, fade[0], fade[1], fade[2], fade[3]);
+                        gl::Uniform2f(self.text_u_pixel_scale, vw, vh);
+                        gl::Uniform1f(self.text_u_fringe, fringe);
                         let (round, radius) = batch
                             .round
                             .map_or(([0.; 4], 0.), |(r, radius)| ([r.x, r.y, r.w, r.h], radius));
@@ -2145,17 +2258,18 @@ impl Renderer {
                         current_fade = Some((batch.fade, batch.round));
                         paint_bound = false;
                     }
-                    if let Some(clip) = batch.clip {
-                        gl::Enable(gl::SCISSOR_TEST);
-                        gl::Scissor(
+                    let clip = batch.clip.map(|clip| {
+                        [
                             px + (clip.x * pw as f32 / 1920.).round() as i32,
                             py + ((1080. - clip.y - clip.h) * ph as f32 / 1080.).round() as i32,
                             (clip.w * pw as f32 / 1920.).round() as i32,
                             (clip.h * ph as f32 / 1080.).round() as i32,
-                        );
-                    } else {
-                        gl::Disable(gl::SCISSOR_TEST);
-                    }
+                        ]
+                    });
+                    scissor(match (clip, damage) {
+                        (Some(a), Some(b)) => Some(intersect_pixels(a, b)),
+                        (a, b) => a.or(b),
+                    });
                     match &batch.kind {
                         BatchKind::Paint {
                             texture,
@@ -2180,6 +2294,7 @@ impl Renderer {
                                     offset += size as usize;
                                 }
                                 paint_bound = true;
+                                mesh_buffer = 0;
                             }
                             gl::BindTexture(gl::TEXTURE_2D, *texture);
                             gl::DrawArrays(gl::TRIANGLES, *start as i32, *count as i32);
@@ -2193,6 +2308,7 @@ impl Renderer {
                                 mesh,
                                 [rect.w / mesh.width, rect.h / mesh.height, rect.x, rect.y],
                                 *tint,
+                                &mut mesh_buffer,
                             );
                             paint_bound = false;
                         }
@@ -2207,12 +2323,13 @@ impl Renderer {
                                 mesh,
                                 [1., 1., origin[0], origin[1]],
                                 *tint,
+                                &mut mesh_buffer,
                             );
                             paint_bound = false;
                         }
                     }
                 }
-                gl::Disable(gl::SCISSOR_TEST);
+                scissor(None);
                 if trace_gl {
                     gl::Finish();
                 }
@@ -2333,45 +2450,38 @@ impl Renderer {
         }
     }
 
-    fn draw_mesh(&self, program: GLuint, mesh: &vector::Mesh, transform: [f32; 4], tint: Color) {
-        let viewport = self.stats.viewport;
+    fn draw_mesh(
+        &self,
+        program: GLuint,
+        mesh: &vector::Mesh,
+        transform: [f32; 4],
+        tint: Color,
+        bound_buffer: &mut GLuint,
+    ) {
         unsafe {
             gl::UseProgram(program);
-            let (u_transform, u_pixel_scale, u_tint) = if program == self.text_program {
-                gl::Uniform1f(
-                    self.text_u_fringe,
-                    if self.stats.multisample_samples > 1 {
-                        0.
-                    } else {
-                        0.5
-                    },
-                );
-                (
-                    self.text_u_transform,
-                    self.text_u_pixel_scale,
-                    self.text_u_tint,
-                )
+            let (u_transform, u_tint) = if program == self.text_program {
+                (self.text_u_transform, self.text_u_tint)
             } else {
-                (
-                    self.vector_u_transform,
-                    self.vector_u_pixel_scale,
-                    self.vector_u_tint,
-                )
+                (self.vector_u_transform, self.vector_u_tint)
             };
-            gl::BindBuffer(gl::ARRAY_BUFFER, mesh.buffer);
-            gl::DisableVertexAttribArray(4);
-            let mut offset = 0;
-            for (index, size) in [2, 2, 4, 1].into_iter().enumerate() {
-                gl::EnableVertexAttribArray(index as u32);
-                gl::VertexAttribPointer(
-                    index as u32,
-                    size,
-                    gl::FLOAT,
-                    gl::FALSE,
-                    36,
-                    (offset * size_of::<f32>()) as *const _,
-                );
-                offset += size as usize;
+            if *bound_buffer != mesh.buffer {
+                gl::BindBuffer(gl::ARRAY_BUFFER, mesh.buffer);
+                gl::DisableVertexAttribArray(4);
+                let mut offset = 0;
+                for (index, size) in [2, 2, 4, 1].into_iter().enumerate() {
+                    gl::EnableVertexAttribArray(index as u32);
+                    gl::VertexAttribPointer(
+                        index as u32,
+                        size,
+                        gl::FLOAT,
+                        gl::FALSE,
+                        36,
+                        (offset * size_of::<f32>()) as *const _,
+                    );
+                    offset += size as usize;
+                }
+                *bound_buffer = mesh.buffer;
             }
             gl::Uniform4f(
                 u_transform,
@@ -2379,11 +2489,6 @@ impl Renderer {
                 transform[1],
                 transform[2],
                 transform[3],
-            );
-            gl::Uniform2f(
-                u_pixel_scale,
-                viewport.width as f32 / 1920.,
-                viewport.height as f32 / 1080.,
             );
             gl::Uniform4f(u_tint, tint[0], tint[1], tint[2], tint[3]);
             gl::DrawArrays(gl::TRIANGLES, 0, mesh.vertices);
@@ -2448,7 +2553,7 @@ impl Renderer {
                 return Err("Screenshot framebuffer is incomplete".into());
             }
         }
-        self.render(commands, size.width, size.height, false);
+        self.render(commands, size.width, size.height, false, None);
         let stats = self.stats.clone();
         let result = self.screenshot(path, size.width, size.height);
         unsafe {
@@ -2592,8 +2697,10 @@ fn opaque_frost(path: &str) -> Option<&str> {
     path.strip_suffix("#frost").filter(|source| is_jpeg(source))
 }
 fn is_jpeg(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+    let bytes = path.as_bytes();
+    let jpg = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".jpg");
+    let jpeg = bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".jpeg");
+    jpg || jpeg
 }
 /// `.../ha-camera-cache/camera.door-7.jpg` -> `camera.door`.
 fn camera_key(path: &str) -> Option<&str> {

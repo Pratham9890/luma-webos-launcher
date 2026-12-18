@@ -1,7 +1,9 @@
 mod aerial_video;
 mod app_artwork;
 mod branding;
+mod damage;
 mod diagnostics;
+mod egl_damage;
 mod font;
 #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
 mod hw_wallpaper;
@@ -2430,6 +2432,38 @@ fn run() -> Result<(), String> {
         state.preferences.text_size_pct,
     );
     startup_stage("renderer");
+    // Only consult the TV release on TV, never change desktop defaults based on host files.
+    let release = webos
+        .then(|| std::fs::read_to_string("/etc/starfish-release").ok())
+        .flatten();
+    let partial_enabled = egl_damage::enabled(
+        release.as_deref(),
+        std::env::var("LUMA_PARTIAL").ok().as_deref(),
+    );
+    let mut partial = partial_enabled
+        .then(egl_damage::PartialUpdate::load)
+        .flatten();
+    if webos {
+        let _ = std::fs::write(
+            "/media/developer/com.denisefremov.luma/luma-partial.txt",
+            format!(
+                "partial={} enabled={} release={:?}\n",
+                partial
+                    .as_ref()
+                    .map_or("off", egl_damage::PartialUpdate::describe),
+                partial_enabled,
+                release.as_deref().map(str::trim)
+            ),
+        );
+    }
+    eprintln!(
+        "Luma partial redraw: {}",
+        partial
+            .as_ref()
+            .map_or("off", egl_damage::PartialUpdate::describe)
+    );
+    let mut damage_tracker = damage::Tracker::default();
+    let mut redrawn_total = 0.;
     // SDL window resizing preserves the context and focus. The logical canvas
     // stays fixed at 1920x1080, regardless of EGL surface resolution.
     let mut applied_surface = requested;
@@ -2758,12 +2792,16 @@ fn run() -> Result<(), String> {
         }
         state.dirty |= assets.artwork.poll();
         // Decode every app icon ahead of time: cards that enter before their
-        // icon arrive grey and turn colored a moment later.
-        for app in &state.inventory.apps {
-            if crate::branding::for_key(&app.brand).is_none()
-                && let Some(source) = app.icon.as_ref()
-            {
-                assets.artwork.get(source);
+        // icon arrive grey and turn colored a moment later. Only sweep the
+        // inventory when something changed (or a decode just finished) instead
+        // of hashing every installed app on idle animation frames.
+        if state.dirty {
+            for app in &state.inventory.apps {
+                if crate::branding::for_key(&app.brand).is_none()
+                    && let Some(source) = app.icon.as_ref()
+                {
+                    assets.artwork.get(source);
+                }
             }
         }
         while let Ok(response) = platform.receiver.try_recv() {
@@ -3110,6 +3148,7 @@ fn run() -> Result<(), String> {
                         visible = false;
                         press = None;
                         drag = None;
+                        damage_tracker.reset();
                         if matches!(state.overlay, Some(Overlay::SystemKeyboard)) {
                             pending = state.finish_text_input();
                         }
@@ -3118,6 +3157,7 @@ fn run() -> Result<(), String> {
                     WindowEvent::FocusLost => press = None,
                     WindowEvent::Shown | WindowEvent::Restored | WindowEvent::FocusGained => {
                         visible = true;
+                        damage_tracker.reset();
                         state.dirty = true;
                         // Double Start+Select on a TV gamepad (pad_watch): close the game.
                         let quit = std::fs::remove_file(pad_watch::FLAG).is_ok();
@@ -3141,7 +3181,10 @@ fn run() -> Result<(), String> {
                     }
                     WindowEvent::Resized(..)
                     | WindowEvent::SizeChanged(..)
-                    | WindowEvent::Exposed => state.dirty = true,
+                    | WindowEvent::Exposed => {
+                        damage_tracker.reset();
+                        state.dirty = true;
+                    }
                     _ => {}
                 },
                 Event::TextInput { text, .. } => state.text(&text),
@@ -3875,6 +3918,28 @@ fn run() -> Result<(), String> {
                         options.capture_size.unwrap_or(Size::HD),
                     )?);
                 }
+                let drawable = Size::new(width, height);
+                if last_drawable != Some(drawable) {
+                    damage_tracker.reset();
+                    if partial_enabled {
+                        partial = egl_damage::PartialUpdate::load();
+                    }
+                }
+                let damage = partial.as_ref().and_then(|partial| {
+                    let clip_padding = 2. * (1920. / width as f32).max(1080. / height as f32);
+                    damage_tracker.compare(&scene.draw, clip_padding);
+                    // A capture drew this frame already; keep its window frame whole.
+                    if final_frame && options.screenshot.is_some() {
+                        return None;
+                    }
+                    let damage = damage_tracker
+                        .damage(partial.buffer_age())
+                        .map(|rect| renderer::Renderer::damage_pixels(rect, width, height));
+                    if let Some(pixels) = damage {
+                        partial.set_damage(pixels);
+                    }
+                    damage
+                });
                 renderer.render(
                     &scene.draw,
                     width,
@@ -3883,7 +3948,12 @@ fn run() -> Result<(), String> {
                         && (state.playback.is_some()
                             || (state.preferences.background == "video"
                                 && state.video_frame_ready)),
+                    damage,
                 );
+                redrawn_total += renderer.stats().redrawn_fraction;
+                if partial.is_some() {
+                    damage_tracker.remember(std::mem::take(&mut scene.draw));
+                }
                 window.gl_swap_window();
                 if renderer.decoding() {
                     state.dirty = true;
@@ -3969,10 +4039,11 @@ fn run() -> Result<(), String> {
                         if delta > limit {
                             let stats = renderer.stats();
                             eprintln!(
-                                "LUMA_SLOW frame={presented} dt={delta:.1} cpu={:.1} build={:.1} tess={} page={:?} focus={:?}",
+                                "LUMA_SLOW frame={presented} dt={delta:.1} cpu={:.1} build={:.1} tess={} redraw={:.2} page={:?} focus={:?}",
                                 stats.cpu_submission_ms,
                                 stats.build_ms,
                                 stats.glyph_tessellations,
+                                stats.redrawn_fraction,
                                 state.page,
                                 state.focus,
                             );
@@ -4047,7 +4118,14 @@ fn run() -> Result<(), String> {
             "filter": state.filter, "preferences": state.preferences, "apps": state.apps().iter().map(|a| &a.id).collect::<Vec<_>>(),
             "error": state.error, "scroll": state.scroll, "home_scroll": state.home_scroll, "subpage": state.subpage, "modal": state.overlay.is_some(), "weather": state.weather,
             "inventory": state.inventory.apps,
-            "ui_text": scene.draw.iter().filter_map(|draw| match draw { renderer::Draw::Text(value, ..) => Some(value), _ => None }).collect::<Vec<_>>() });
+            "ui_text": (if partial.is_some() && !damage_tracker.previous().is_empty() {
+                damage_tracker.previous()
+            } else {
+                &scene.draw
+            })
+            .iter()
+            .filter_map(|draw| match draw { renderer::Draw::Text(value, ..) => Some(value), _ => None })
+            .collect::<Vec<_>>() });
         std::fs::write(
             path,
             serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
@@ -4066,6 +4144,10 @@ fn run() -> Result<(), String> {
             "drawable_is_4k": Size::new(dw, dh).is_4k(), "presented_frames": presented,
             "graphics": renderer.info, "last_presented": renderer.stats(), "capture": captured,
             "profile": options.profile_frames.map(|_| profile.summary()),
+            "partial_redraw": partial
+                .as_ref()
+                .map(egl_damage::PartialUpdate::describe),
+            "redrawn_fraction_mean": redrawn_total / presented.max(1) as f64,
             "ui_resolution": state.preferences.ui_resolution,
             "ui_auto_cap":state.preferences.auto_ui_cap,
             "ui_applied_surface":applied_surface,
