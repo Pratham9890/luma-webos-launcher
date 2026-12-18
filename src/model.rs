@@ -237,6 +237,47 @@ impl UiResolution {
         }
     }
 }
+/// EGL MSAA sample count for the UI surface on webOS. Off (0) uses the
+/// renderer's built-in shader anti-aliasing for glyphs and vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Msaa {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    Two,
+    #[serde(rename = "4x")]
+    Four,
+}
+impl Msaa {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (1×)",
+            Self::Two => "2×",
+            Self::Four => "4×",
+        }
+    }
+    pub const fn samples(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Two,
+            Self::Two => Self::Four,
+            Self::Four => Self::Off,
+        }
+    }
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::Four,
+            Self::Two => Self::Off,
+            Self::Four => Self::Two,
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -273,6 +314,8 @@ pub struct Preferences {
     pub ui_resolution: UiResolution,
     /// Last stable Auto ceiling for this particular TV. Lowered only; no oscillation.
     pub auto_ui_cap: UiResolution,
+    /// EGL MSAA for the UI surface; applied on the next app launch.
+    pub msaa: Msaa,
 
     pub greeting_style: GreetingStyle,
     pub weather_day_history: Vec<DayRecord>,
@@ -333,6 +376,7 @@ impl Default for Preferences {
             screensaver_minutes: 10,
             ui_resolution: UiResolution::Qhd,
             auto_ui_cap: UiResolution::Uhd,
+            msaa: Msaa::Two,
 
             greeting_style: GreetingStyle::Rude,
             weather_day_history: Vec::new(),

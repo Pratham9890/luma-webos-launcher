@@ -102,6 +102,7 @@ pub enum Target {
     PhraseSubtitleSize,
     UiSounds,
     Screensaver,
+    Msaa,
     UiResolutionOpen,
     UiResolutionPick(usize),
     HeadingFontPick(usize),
@@ -2807,6 +2808,15 @@ impl State {
                         self.dirty = true;
                         return vec![Effect::Save];
                     }
+                    Target::Msaa if matches!(direction, Direction::Left | Direction::Right) => {
+                        self.preferences.msaa = if matches!(direction, Direction::Right) {
+                            self.preferences.msaa.next()
+                        } else {
+                            self.preferences.msaa.prev()
+                        };
+                        self.dirty = true;
+                        return vec![Effect::Save];
+                    }
                     Target::UiResolutionOpen if matches!(direction, Direction::Right) => {
                         return self.activate();
                     }
@@ -2827,6 +2837,7 @@ impl State {
                         | Target::PhraseSubtitleSize
                         | Target::UiSounds
                         | Target::Screensaver
+                        | Target::Msaa
                         | Target::UiResolutionOpen
                 ) && self.section == APPEARANCE_SECTION
                     && self.settings_level == SettingsLevel::Section
@@ -2847,6 +2858,8 @@ impl State {
                         (Target::UiSounds, Direction::Up) => Target::PhraseSubtitleSize,
                         (Target::UiSounds, Direction::Down) => Target::Screensaver,
                         (Target::Screensaver, Direction::Up) => Target::UiSounds,
+                        (Target::Screensaver, Direction::Down) => Target::Msaa,
+                        (Target::Msaa, Direction::Up) => Target::Screensaver,
                         (Target::UiResolutionOpen, Direction::Up) => Target::AccentOption(2),
                         (Target::UiResolutionOpen, Direction::Down) => Target::HeadingFontOpen,
                         (_, Direction::Left) => Target::SettingsBack,
@@ -4102,6 +4115,11 @@ impl State {
                 let now = self.preferences.screensaver_minutes;
                 let at = steps.iter().position(|&m| m == now).unwrap_or(0);
                 self.preferences.screensaver_minutes = steps[(at + 1) % steps.len()];
+                return vec![Effect::Save];
+            }
+            Target::Msaa => {
+                self.preferences.msaa = self.preferences.msaa.next();
+                self.dirty = true;
                 return vec![Effect::Save];
             }
             Target::PhraseTitleSize | Target::PhraseSubtitleSize => {
