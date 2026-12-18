@@ -2346,9 +2346,17 @@ impl Renderer {
                         0.5
                     },
                 );
-                (self.text_u_transform, self.text_u_pixel_scale, self.text_u_tint)
+                (
+                    self.text_u_transform,
+                    self.text_u_pixel_scale,
+                    self.text_u_tint,
+                )
             } else {
-                (self.vector_u_transform, self.vector_u_pixel_scale, self.vector_u_tint)
+                (
+                    self.vector_u_transform,
+                    self.vector_u_pixel_scale,
+                    self.vector_u_tint,
+                )
             };
             gl::BindBuffer(gl::ARRAY_BUFFER, mesh.buffer);
             gl::DisableVertexAttribArray(4);
@@ -2365,7 +2373,13 @@ impl Renderer {
                 );
                 offset += size as usize;
             }
-            gl::Uniform4f(u_transform, transform[0], transform[1], transform[2], transform[3]);
+            gl::Uniform4f(
+                u_transform,
+                transform[0],
+                transform[1],
+                transform[2],
+                transform[3],
+            );
             gl::Uniform2f(
                 u_pixel_scale,
                 viewport.width as f32 / 1920.,

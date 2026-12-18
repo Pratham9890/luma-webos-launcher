@@ -2890,6 +2890,7 @@ fn run() -> Result<(), String> {
         }
 
         moonlight_tick(&mut state, &preferences_path, &platform);
+        library_tick(&mut state, &preferences_path);
         // A cursor resting near the left/right edge of a Home row scrolls it,
         // faster the closer it is to the screen edge (like the stock LG home).
         let edge_dt = edge_at.elapsed().as_secs_f32().min(0.05);
@@ -3683,21 +3684,6 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        weather_tick(&mut state, &weather_service, visible, &preferences_path);
-        state.dirty |= widgets::tick(
-            &mut state.widget_data,
-            &state.preferences.widgets,
-            state.preferences.weather_location.as_ref(),
-            visible && state.page == state::Page::Home,
-            state.widget_detail.is_some(),
-        );
-        for (id, images) in media::thumbs_poll() {
-            state.movie_thumbs(id, images);
-        }
-        jellyfin_tick(&mut state, &preferences_path, &platform);
-        plex_tick(&mut state, &preferences_path, &platform);
-        moonlight_tick(&mut state, &preferences_path, &platform);
-        library_tick(&mut state, &preferences_path);
         if state.music.tick() {
             state.music_changed();
         }
