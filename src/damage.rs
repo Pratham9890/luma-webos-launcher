@@ -351,11 +351,14 @@ mod tests {
     }
 
     #[test]
-    fn changed_clip_forces_a_full_redraw() {
+    fn changed_clip_includes_the_affected_draws() {
         let mut tracker = Tracker::default();
         tracker.push(&[Draw::Clip(None), shape(100.)]);
-        tracker.push(&[Draw::Clip(Some(Rect::new(0., 0., 800., 600.))), shape(100.)]);
-        assert!(tracker.damage(1).is_none());
+        tracker.push(&[Draw::Clip(Some(Rect::new(0., 0., 50., 50.))), shape(100.)]);
+        let damage = tracker.damage(1).unwrap();
+        assert!(damage.x <= 99. && damage.x + damage.w >= 201.);
+        assert!(damage.y <= 299. && damage.y + damage.h >= 401.);
+        assert!(damage.w < 1920.);
         tracker.reset();
         assert!(tracker.damage(1).is_none());
     }
