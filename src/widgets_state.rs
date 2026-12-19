@@ -279,9 +279,15 @@ impl State {
             && let Some(app) = rect_of(controls, &self.focus)
         {
             let cx = app.center().0;
+            let grid = self.home_grid();
             let above = controls
                 .iter()
-                .filter(|c| matches!(c.target, Target::Widget(_) | Target::WidgetTile(..)))
+                .filter(|c| match c.target {
+                    Target::Widget(_) | Target::WidgetTile(..) => true,
+                    // The all-apps Home shows text widgets as cards too.
+                    Target::WidgetText(_) => grid,
+                    _ => false,
+                })
                 .filter(|c| c.rect.y < app.y && c.rect.x <= cx && cx <= c.rect.x + c.rect.w)
                 .max_by(|a, b| a.rect.y.total_cmp(&b.rect.y))
                 .map(|c| c.target.clone());

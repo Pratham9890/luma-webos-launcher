@@ -3579,6 +3579,12 @@ fn home_grid_scene_shows_every_app_below_the_widget_band() {
         .filter(|control| matches!(control.target, Target::Widget(_)))
         .collect();
     assert!(!widgets.is_empty());
+    assert!(
+        !apps
+            .iter()
+            .any(|control| matches!(control.target, Target::WidgetText(0))),
+        "weather already has a card"
+    );
     for control in apps.iter().filter(|c| matches!(c.target, Target::App(_))) {
         assert!(widgets.iter().all(|w| w.rect.y + w.rect.h < control.rect.y));
     }
@@ -3589,7 +3595,10 @@ fn home_grid_scene_shows_every_app_below_the_widget_band() {
     state.direction(Direction::Up, &controls(&state));
     assert_eq!(state.focus, Target::App(ids[last_column].clone()));
     state.direction(Direction::Up, &controls(&state));
-    assert!(matches!(state.focus, Target::Widget(_)));
+    assert!(matches!(
+        state.focus,
+        Target::Widget(_) | Target::WidgetText(_)
+    ));
 }
 
 #[test]

@@ -169,6 +169,8 @@ fn band(state: &State) -> Vec<(Target, Kind, Rect)> {
         .text
         .iter()
         .enumerate()
+        // A widget that already has a card isn't shown a second time.
+        .filter(|(_, kind)| prefs.blocks.iter().all(|b| b.kind != **kind))
         .map(|(i, kind)| (Target::WidgetText(i), *kind, 1));
     let mut used = 0;
     let shown: Vec<_> = blocks
