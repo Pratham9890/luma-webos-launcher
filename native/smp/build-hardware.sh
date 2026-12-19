@@ -20,7 +20,8 @@ for source in "$ROOT/native/smp/luma_hwplayer.c" "$V/json_scan.c" "$V/pacer.c" \
         -c "$source" -o "$OBJ/$(basename "$source" .c).o"
 done
 CXX="$WEBOS_NDK/bin/arm-webos-linux-gnueabi-g++"
-"$CXX" --sysroot="$SYSROOT" -O2 -fPIC -std=c++17 -I"$V" -c "$V/smp_api.cpp" -o "$OBJ/smp_api.o"
+"$CXX" --sysroot="$SYSROOT" -O2 -fPIC -std=c++17 -I"$V" \
+    -I"$SYSROOT/usr/include/starfish-media-pipeline" -c "$V/smp_api.cpp" -o "$OBJ/smp_api.o"
 "$CXX" --sysroot="$SYSROOT" -shared -Wl,-soname,libluma_smpplayer.so \
     -o "$OUT/libluma_smpplayer.so" "$OBJ"/*.o \
     -L"$SYSROOT/usr/lib" -L"$SDL_DIR/lib" -lplayerAPIs -lSDL2 -lpthread -ldl \
