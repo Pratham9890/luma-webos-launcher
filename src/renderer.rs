@@ -936,13 +936,11 @@ impl Renderer {
         // With no outline, corner clip or hole, the middle of the quad has a
         // constant coverage of 1: draw it with the cheap flat program and keep
         // the surrounding bands on the full one.
-        let flat_ok = border == 0.
-            && self.round.is_none()
-            && self.holes.is_empty()
-            && !self.prof_old
-            && !self.prof_noflat;
-        let interior = if flat_ok {
-            flat_interior(rect, radius, self.fade)
+        let cheap = border <= 0. && self.round.is_none() && !self.prof_old && !self.prof_noflat;
+        // A plain quad has nothing but such a middle, also around its holes.
+        let plain = cheap && radius < 0. && radius > -1.5 && self.fade.is_none();
+        let interior = if cheap && self.holes.is_empty() {
+            flat_interior(rect, radius, -border, self.fade)
         } else {
             None
         };
@@ -993,7 +991,7 @@ impl Renderer {
             let progress = ramp.progress(x, y);
             [0, 1, 2, 3].map(|i| colors[0][i] * (1. - progress) + colors[1][i] * progress)
         };
-        for (group, flat) in [(parts, false), (flats, true)] {
+        for (group, flat) in [(parts, plain), (flats, true)] {
             let group_start = self.vertices.len() / 14;
             for part in group.iter().filter(|p| p[2] > p[0] && p[3] > p[1]) {
                 for (cx, cy) in [(0, 1), (2, 1), (0, 3), (0, 3), (2, 1), (2, 3)] {
@@ -2442,14 +2440,15 @@ impl Renderer {
             // Paint of this command under a later opaque cover is overwritten
             // anyway: skip those fragments (text and icons are unaffected).
             self.holes.clear();
-            if matches!(
+            let fill = matches!(
                 command,
                 Draw::Shape(..)
                     | Draw::RoundedGradient(..)
                     | Draw::DiagonalGradient(..)
                     | Draw::HGradient(..)
                     | Draw::Shadow(..)
-            ) {
+            );
+            if fill || is_backdrop(command) {
                 let reach = command_bounds(command);
                 let mut found: Vec<Rect> = covers
                     .iter()
@@ -3158,8 +3157,13 @@ fn command_bounds(command: &Draw) -> Option<Rect> {
         | Draw::DiagonalGradient(r, ..)
         | Draw::HGradient(r, ..) => Some(*r),
         Draw::Shadow(r, _, blur, _) => Some(r.inset(-*blur)),
+        Draw::Image(_, r, ..) if is_backdrop(command) => Some(*r),
         _ => None,
     }
+}
+/// The full-screen photo behind the page.
+fn is_backdrop(command: &Draw) -> bool {
+    matches!(command, Draw::Image(path, rect, 0., false) if covers_screen(*rect) && is_jpeg(path))
 }
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
@@ -3233,7 +3237,7 @@ fn regroup<K: PartialEq>(items: &[Option<(K, [f32; 4])>]) -> Vec<Vec<usize>> {
 /// rect-normalized coordinates. None when no such part is worth a batch: a
 /// baked sprite, a quad too small to pay for the split, a degenerate fade band,
 /// or an interior thinner than 8 logical pixels.
-fn flat_interior(rect: Rect, radius: f32, fade: Option<[f32; 4]>) -> Option<[f32; 4]> {
+fn flat_interior(rect: Rect, radius: f32, blur: f32, fade: Option<[f32; 4]>) -> Option<[f32; 4]> {
     if radius <= -1.5 {
         return None;
     }
@@ -3242,7 +3246,9 @@ fn flat_interior(rect: Rect, radius: f32, fade: Option<[f32; 4]>) -> Option<[f32
     } else if rect.w * rect.h < 40000. {
         return None;
     } else {
-        radius + 2.
+        // A shadow reaches full strength one blur width inside its box, which
+        // is itself one blur width inside the quad.
+        radius.max(blur) + blur + 2.
     };
     let (x0, mut y0) = (margin, margin);
     let (x1, mut y1) = (rect.w - margin, rect.h - margin);
@@ -3754,33 +3760,40 @@ mod flat_tests {
     #[test]
     fn a_plain_rect_is_flat_from_edge_to_edge() {
         let rect = Rect::new(0., 0., 1920., 1080.);
-        assert_part(flat_interior(rect, -1., None), [0., 0., 1., 1.]);
+        assert_part(flat_interior(rect, -1., 0., None), [0., 0., 1., 1.]);
     }
 
     #[test]
     fn a_rounded_card_keeps_the_corner_ring() {
         let rect = Rect::new(0., 0., 800., 600.);
-        let part = flat_interior(rect, 26., None);
+        let part = flat_interior(rect, 26., 0., None);
         assert_part(part, [28. / 800., 28. / 600., 772. / 800., 572. / 600.]);
+    }
+
+    #[test]
+    fn a_shadow_is_flat_inside_its_blur() {
+        let rect = Rect::new(0., 0., 800., 600.);
+        let part = flat_interior(rect, 28., 24., None);
+        assert_part(part, [54. / 800., 54. / 600., 746. / 800., 546. / 600.]);
     }
 
     #[test]
     fn a_small_rounded_rect_stays_one_batch() {
         let rect = Rect::new(0., 0., 100., 100.);
-        assert!(flat_interior(rect, 26., None).is_none());
+        assert!(flat_interior(rect, 26., 0., None).is_none());
     }
 
     #[test]
     fn a_fade_band_clips_the_flat_height() {
         let rect = Rect::new(0., 100., 800., 600.);
-        let part = flat_interior(rect, 26., Some([0., 150., 400., 1080.]));
+        let part = flat_interior(rect, 26., 0., Some([0., 150., 400., 1080.]));
         assert_part(part, [28. / 800., 50. / 600., 772. / 800., 300. / 600.]);
     }
 
     #[test]
     fn a_baked_sprite_is_never_flat() {
         let rect = Rect::new(0., 0., 1920., 1080.);
-        assert!(flat_interior(rect, -2., None).is_none());
+        assert!(flat_interior(rect, -2., 0., None).is_none());
     }
 
     #[test]
