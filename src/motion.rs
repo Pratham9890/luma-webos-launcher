@@ -11,6 +11,8 @@ pub const PAGE_IN: f32 = 0.200;
 pub const PAGE_OUT: f32 = 0.200;
 pub const STAGGER: f32 = 0.040;
 pub const SCROLL: f32 = 0.180;
+/// Floor for scroll steps: logical pixels per second, so the tail of an ease still lands.
+pub const SCROLL_MIN_SPEED: f32 = 240.;
 // Authored grid cascade: all eight visible cards have their own beat.
 pub const CARD_STAGGER: f32 = 0.052;
 pub const CARD_IN: f32 = 0.340;
@@ -110,8 +112,15 @@ pub fn chase(current: f32, target: f32, dt: f32, reduced: bool) -> f32 {
     if reduced || (target - current).abs() < 0.35 {
         return target;
     }
-    // 96% settled in approximately 180 ms, without overshoot.
-    current + (target - current) * (1. - (-(3.22 / SCROLL) * dt.max(0.)).exp())
+    // 96% settled in approximately 180 ms; the exponential tail is floored at
+    // SCROLL_MIN_SPEED so the last pixels land instead of crawling, never overshooting.
+    let remaining = target - current;
+    let eased = remaining * (1. - (-(3.22 / SCROLL) * dt.max(0.)).exp());
+    let step = eased.abs().max(SCROLL_MIN_SPEED * dt.max(0.)) * remaining.signum();
+    if step.abs() >= remaining.abs() {
+        return target;
+    }
+    current + step
 }
 #[cfg(test)]
 mod tests {
@@ -130,6 +139,20 @@ mod tests {
         }
         assert!((x - 500.).abs() < 3.);
         assert_eq!(chase(0., 500., 0.016, true), 500.);
+    }
+    #[test]
+    fn chase_never_overshoots_and_settles_within_18_steps() {
+        let mut x = 0.;
+        let mut steps = 0;
+        while x != 308. {
+            let next = chase(x, 308., 0.016, false);
+            assert!(next > x, "chase stalled or reversed at {next}");
+            assert!(next <= 308., "chase overshot to {next}");
+            x = next;
+            steps += 1;
+            assert!(steps <= 18, "chase did not settle within 18 steps");
+        }
+        assert_eq!(x, 308.);
     }
     #[test]
     fn sixth_card_staggers_later_than_fourth() {

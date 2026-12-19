@@ -847,9 +847,25 @@ fn compose(
         state.previous_overlay_layer =
             Some((std::mem::take(&mut state.last_overlay), Instant::now()));
     }
+    // Snap the scroll offsets onto whole device pixels while the scene is built, so cards
+    // and the text they carry round to the same edge instead of drifting apart.
+    let scale = state.preferences.resolved_ui_size().scale();
+    let saved_scroll = state.scroll;
+    let saved_home_scroll = state.home_scroll;
+    let snapped_scroll = (saved_scroll * scale).round() / scale;
+    let snapped_home_scroll = (saved_home_scroll * scale).round() / scale;
+    state.scroll = snapped_scroll;
+    state.home_scroll = snapped_home_scroll;
     let mut scene = view::scene_with_pill(state, assets, pill, width, now);
     if !state.pointer && state.overlay.is_none() && state.reveal_focus(&scene.controls) {
         scene = view::scene_with_pill(state, assets, pill, width, now);
+    }
+    // With reduced motion, revealing the focus jumps the scroll: keep that jump.
+    if state.scroll == snapped_scroll {
+        state.scroll = saved_scroll;
+    }
+    if state.home_scroll == snapped_home_scroll {
+        state.home_scroll = saved_home_scroll;
     }
     state.last_body = scene.draw[scene.body_range.clone()].to_vec();
     state.last_panel = scene.draw[scene.settings_panel_range.clone()].to_vec();
@@ -2503,7 +2519,16 @@ fn run() -> Result<(), String> {
     let mut signals_at = Instant::now();
     let mut retry_at = Instant::now();
     let mut signals_pending = false;
-    let mut navigation_key = (state.preferences.language, state.show_smart_tab());
+    assets.active_heading.set(state.preferences.heading_font);
+    assets.active_text.set(state.preferences.text_font);
+    assets.heading_pct.set(state.preferences.heading_size_pct);
+    assets.text_pct.set(state.preferences.text_size_pct);
+    let mut navigation_key = (
+        state.preferences.language,
+        state.show_smart_tab(),
+        state.preferences.text_font,
+        state.preferences.text_size_pct,
+    );
     let mut navigation = view::navigation_for(&assets, navigation_key.0, navigation_key.1);
     let mut pill = navigation.items[0].x;
     let mut pill_width = navigation.items[0].w;
@@ -3828,7 +3853,14 @@ fn run() -> Result<(), String> {
         assets.active_text.set(state.preferences.text_font);
         assets.heading_pct.set(state.preferences.heading_size_pct);
         assets.text_pct.set(state.preferences.text_size_pct);
-        let nav_key = (state.preferences.language, state.show_smart_tab());
+        // Tab widths follow the font and text size; a stale width pushed the
+        // highlight into the edge of the bar on the first and last tab.
+        let nav_key = (
+            state.preferences.language,
+            state.show_smart_tab(),
+            state.preferences.text_font,
+            state.preferences.text_size_pct,
+        );
         if nav_key != navigation_key {
             navigation_key = nav_key;
             navigation = view::navigation_for(&assets, nav_key.0, nav_key.1);

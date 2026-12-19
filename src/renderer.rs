@@ -475,6 +475,8 @@ enum BatchKind {
         crisp: bool,
         // Full-screen wallpaper/still must be behind cached glass and scrim.
         underlay: bool,
+        // Fragments provably free of corner, border and fade maths.
+        flat: bool,
     },
     Vector {
         path: String,
@@ -497,10 +499,12 @@ struct Batch {
 
 pub struct Renderer {
     program: GLuint,
+    flat_program: GLuint,
     vector_program: GLuint,
     text_program: GLuint,
     paint_u_aa: GLint,
     paint_u_texture: GLint,
+    flat_u_texture: GLint,
     paint_u_edge_fade: GLint,
     paint_u_round_clip: GLint,
     paint_u_round_radius: GLint,
@@ -551,6 +555,8 @@ pub struct Renderer {
     prof_finish: bool,
     // LUMA_PROF_OLD: draw without the fill-rate savings, for A/B timing.
     prof_old: bool,
+    // LUMA_PROF_NOFLAT: draw interiors with the full paint program, for A/B timing.
+    prof_noflat: bool,
     // Areas that opaque draws later in this frame will overwrite (see render).
     holes: Vec<Rect>,
     // Blurred 240x135 RGBA of each frost source, for baked plate variants.
@@ -607,6 +613,17 @@ impl Renderer {
             &(fragment_prefix.clone() + include_str!("shaders/paint.frag")),
             &[c"a_position", c"a_uv", c"a_color", c"a_shape", c"a_params"],
         )?;
+        let flat_program = match link(
+            &(vertex_prefix.clone() + include_str!("shaders/paint_flat.vert")),
+            &(fragment_prefix.clone() + include_str!("shaders/paint_flat.frag")),
+            &[c"a_position", c"a_uv", c"a_color"],
+        ) {
+            Ok(program) => program,
+            Err(error) => {
+                unsafe { gl::DeleteProgram(program) };
+                return Err(error);
+            }
+        };
         let vector_program = match link(
             &(vertex_prefix.clone() + include_str!("shaders/vector.vert")),
             &(fragment_prefix.clone() + include_str!("shaders/vector.frag")),
@@ -614,7 +631,10 @@ impl Renderer {
         ) {
             Ok(program) => program,
             Err(error) => {
-                unsafe { gl::DeleteProgram(program) };
+                unsafe {
+                    gl::DeleteProgram(program);
+                    gl::DeleteProgram(flat_program);
+                }
                 return Err(error);
             }
         };
@@ -627,6 +647,7 @@ impl Renderer {
             Err(error) => {
                 unsafe {
                     gl::DeleteProgram(program);
+                    gl::DeleteProgram(flat_program);
                     gl::DeleteProgram(vector_program);
                 }
                 return Err(error);
@@ -660,6 +681,7 @@ impl Renderer {
         };
         let paint_u_aa = uniform(program, c"u_aa");
         let paint_u_texture = uniform(program, c"u_texture");
+        let flat_u_texture = uniform(flat_program, c"u_texture");
         let paint_u_edge_fade = uniform(program, c"u_edge_fade");
         let paint_u_round_clip = uniform(program, c"u_round_clip");
         let paint_u_round_radius = uniform(program, c"u_round_radius");
@@ -674,10 +696,12 @@ impl Renderer {
         let text_u_fringe = uniform(text_program, c"u_fringe");
         Ok(Self {
             program,
+            flat_program,
             vector_program,
             text_program,
             paint_u_aa,
             paint_u_texture,
+            flat_u_texture,
             paint_u_edge_fade,
             paint_u_round_clip,
             paint_u_round_radius,
@@ -735,6 +759,7 @@ impl Renderer {
                 .unwrap_or(0),
             prof_finish: std::env::var_os("LUMA_PROF_FINISH").is_some_and(|v| v == "1"),
             prof_old: std::env::var_os("LUMA_PROF_OLD").is_some_and(|v| v == "1"),
+            prof_noflat: std::env::var_os("LUMA_PROF_NOFLAT").is_some_and(|v| v == "1"),
             holes: Vec::new(),
             frost_pixels: HashMap::new(),
             cameras: HashMap::new(),
@@ -901,13 +926,27 @@ impl Renderer {
             && rect.y <= 0.
             && rect.w >= 1900.
             && rect.h >= 1000.;
-        let start = self.vertices.len() / 14;
+        let crisp = border > 0. || texture != self.white.id;
+        // With no outline, corner clip or hole, the middle of the quad has a
+        // constant coverage of 1: draw it with the cheap flat program and keep
+        // the surrounding bands on the full one.
+        let flat_ok = border == 0.
+            && self.round.is_none()
+            && self.holes.is_empty()
+            && !self.prof_old
+            && !self.prof_noflat;
+        let interior = if flat_ok {
+            flat_interior(rect, radius, self.fade)
+        } else {
+            None
+        };
         // An outline only covers a ring along the edge. Rasterize four bands
         // (rounded corners included) instead of the whole interior, whose
         // fragments all have zero coverage. The SDF per fragment is unchanged.
         let band = radius.max(border) + 2.;
         let ring;
         let cells;
+        let edges;
         let parts: &[[f32; 4]] = if self.prof_old {
             &[[0., 0., 1., 1.]]
         } else if border > 0. && rect.w > band * 4. && rect.h > band * 4. {
@@ -922,33 +961,70 @@ impl Renderer {
         } else if border <= 0. && !self.holes.is_empty() {
             cells = subtract_holes(rect, &self.holes);
             &cells
+        } else if let Some([x0, y0, x1, y1]) = interior {
+            edges = [
+                [0., 0., 1., y0],
+                [0., y1, 1., 1.],
+                [0., y0, x0, y1],
+                [x1, y0, 1., y1],
+            ];
+            &edges
         } else {
             &[[0., 0., 1., 1.]]
         };
-        for part in parts.iter().filter(|p| p[2] > p[0] && p[3] > p[1]) {
-            for (cx, cy) in [(0, 1), (2, 1), (0, 3), (0, 3), (2, 1), (2, 3)] {
-                let (x, y) = (part[cx], part[cy]);
-                let progress = ramp.progress(x, y);
-                let color: Color =
-                    [0, 1, 2, 3].map(|i| colors[0][i] * (1. - progress) + colors[1][i] * progress);
-                self.vertices.extend_from_slice(&[
-                    rect.x + x * rect.w,
-                    rect.y + y * rect.h,
-                    uv[0] + x * (uv[2] - uv[0]),
-                    uv[1] + y * (uv[3] - uv[1]),
-                    color[0],
-                    color[1],
-                    color[2],
-                    color[3],
-                    (x - 0.5) * rect.w,
-                    (y - 0.5) * rect.h,
-                    rect.w / 2.,
-                    rect.h / 2.,
-                    radius,
-                    border,
-                ]);
+        // The band parts are skipped where they are empty, so a whole-rect
+        // interior submits nothing but the flat batch.
+        let inner;
+        let flats: &[[f32; 4]] = match interior {
+            Some(part) => {
+                inner = [part];
+                &inner
             }
+            None => &[],
+        };
+        // Colour at a unit-quad point: the ramp's two stops interpolated.
+        let color_at = |x: f32, y: f32| -> Color {
+            let progress = ramp.progress(x, y);
+            [0, 1, 2, 3].map(|i| colors[0][i] * (1. - progress) + colors[1][i] * progress)
+        };
+        for (group, flat) in [(parts, false), (flats, true)] {
+            let group_start = self.vertices.len() / 14;
+            for part in group.iter().filter(|p| p[2] > p[0] && p[3] > p[1]) {
+                for (cx, cy) in [(0, 1), (2, 1), (0, 3), (0, 3), (2, 1), (2, 3)] {
+                    let (x, y) = (part[cx], part[cy]);
+                    let color = color_at(x, y);
+                    self.vertices.extend_from_slice(&[
+                        rect.x + x * rect.w,
+                        rect.y + y * rect.h,
+                        uv[0] + x * (uv[2] - uv[0]),
+                        uv[1] + y * (uv[3] - uv[1]),
+                        color[0],
+                        color[1],
+                        color[2],
+                        color[3],
+                        (x - 0.5) * rect.w,
+                        (y - 0.5) * rect.h,
+                        rect.w / 2.,
+                        rect.h / 2.,
+                        radius,
+                        border,
+                    ]);
+                }
+            }
+            self.push_paint(group_start, texture, underlay, crisp, flat);
         }
+    }
+
+    /// Merge the vertices added since `start` into the previous paint batch when
+    /// everything matches, or submit them as a new one.
+    fn push_paint(
+        &mut self,
+        start: usize,
+        texture: GLuint,
+        underlay: bool,
+        crisp: bool,
+        flat: bool,
+    ) {
         let added = self.vertices.len() / 14 - start;
         if added == 0 {
             return;
@@ -966,10 +1042,12 @@ impl Renderer {
                     texture: previous,
                     count,
                     underlay: previous_underlay,
+                    flat: previous_flat,
                     ..
                 } = &mut batch.kind
                 && *previous == texture
                 && *previous_underlay == underlay
+                && *previous_flat == flat
             {
                 *count += added;
                 return;
@@ -980,8 +1058,9 @@ impl Renderer {
                 texture,
                 start,
                 count: added,
-                crisp: border > 0. || texture != self.white.id,
+                crisp,
                 underlay,
+                flat,
             },
             clip: self.clip,
             fade: self.fade,
@@ -1040,6 +1119,7 @@ impl Renderer {
                 count: 12,
                 crisp: false,
                 underlay: false,
+                flat: false,
             },
             clip: self.clip,
             fade: self.fade,
@@ -2538,10 +2618,12 @@ impl Renderer {
                 gl::UseProgram(self.program);
                 gl::Uniform1f(self.paint_u_aa, 0.85 / pixel_scale.max(0.01));
                 gl::Uniform1i(self.paint_u_texture, 0);
+                gl::Uniform1i(self.flat_u_texture, 0);
                 gl::ActiveTexture(gl::TEXTURE0);
                 let mut paint_bound = false;
                 let mut mesh_buffer = 0u32;
                 let mut current_fade = None;
+                let mut current_program = self.program;
                 for batch in &self.batches {
                     if hybrid {
                         let belongs = match pass {
@@ -2603,6 +2685,7 @@ impl Renderer {
                         gl::Uniform1f(self.paint_u_round_radius, radius);
                         current_fade = Some((batch.fade, batch.round));
                         paint_bound = false;
+                        current_program = self.program;
                     }
                     let clip = batch.clip.map(|clip| {
                         [
@@ -2621,10 +2704,12 @@ impl Renderer {
                             texture,
                             start,
                             count,
+                            flat,
                             ..
                         } => {
                             if !paint_bound {
                                 gl::UseProgram(self.program);
+                                current_program = self.program;
                                 gl::BindBuffer(gl::ARRAY_BUFFER, self.buffer);
                                 let mut offset = 0;
                                 for (index, size) in [2, 2, 4, 4, 2].into_iter().enumerate() {
@@ -2642,6 +2727,16 @@ impl Renderer {
                                 paint_bound = true;
                                 mesh_buffer = 0;
                             }
+                            // Attribute pointers are shared: only the program changes.
+                            let program = if *flat {
+                                self.flat_program
+                            } else {
+                                self.program
+                            };
+                            if program != current_program {
+                                gl::UseProgram(program);
+                                current_program = program;
+                            }
                             gl::BindTexture(gl::TEXTURE_2D, *texture);
                             gl::DrawArrays(gl::TRIANGLES, *start as i32, *count as i32);
                         }
@@ -2657,6 +2752,7 @@ impl Renderer {
                                 &mut mesh_buffer,
                             );
                             paint_bound = false;
+                            current_program = self.vector_program;
                         }
                         BatchKind::Text { key, origin, tint } => {
                             let Some(mesh) =
@@ -2672,6 +2768,7 @@ impl Renderer {
                                 &mut mesh_buffer,
                             );
                             paint_bound = false;
+                            current_program = self.text_program;
                         }
                     }
                 }
@@ -2982,6 +3079,38 @@ fn intersect(a: Rect, b: Rect) -> Rect {
         (a.y + a.h).min(b.y + b.h) - y,
     )
 }
+/// The part of `rect` whose fragments need no corner, border or fade maths, in
+/// rect-normalized coordinates. None when no such part is worth a batch: a
+/// baked sprite, a quad too small to pay for the split, a degenerate fade band,
+/// or an interior thinner than 8 logical pixels.
+fn flat_interior(rect: Rect, radius: f32, fade: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    if radius <= -1.5 {
+        return None;
+    }
+    let margin = if radius < 0. {
+        0.
+    } else if rect.w * rect.h < 40000. {
+        return None;
+    } else {
+        radius + 2.
+    };
+    let (x0, mut y0) = (margin, margin);
+    let (x1, mut y1) = (rect.w - margin, rect.h - margin);
+    // Between the two fade bands the mask is exactly 1; clip to that range.
+    if let Some([a, b, c, _]) = fade
+        && b > a
+    {
+        if b > c {
+            return None;
+        }
+        y0 = y0.max(b - rect.y);
+        y1 = y1.min(c - rect.y);
+    }
+    if x1 - x0 < 8. || y1 - y0 < 8. {
+        return None;
+    }
+    Some([x0 / rect.w, y0 / rect.h, x1 / rect.w, y1 / rect.h])
+}
 /// `rect` minus `holes` as row-merged grid cells in rect-normalized coordinates.
 fn subtract_holes(rect: Rect, holes: &[Rect]) -> Vec<[f32; 4]> {
     let norm: Vec<[f32; 4]> = holes
@@ -3246,6 +3375,7 @@ impl Drop for Renderer {
             }
             gl::DeleteBuffers(1, &self.buffer);
             gl::DeleteProgram(self.program);
+            gl::DeleteProgram(self.flat_program);
             gl::DeleteProgram(self.vector_program);
             gl::DeleteProgram(self.text_program);
             if self.vao != 0 {
@@ -3457,5 +3587,49 @@ mod atlas_tests {
         assert_eq!(atlas.allocate(30, 30), Some([0, ATLAS_WHITE]));
         assert_eq!(atlas.allocate(ATLAS_SIZE[0] + 1, 10), None);
         assert!(!atlas.full, "oversized artwork does not count as full");
+    }
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::{Rect, flat_interior};
+
+    fn assert_part(actual: Option<[f32; 4]>, expected: [f32; 4]) {
+        let actual = actual.expect("expected a flat interior");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((*a - e).abs() < 1e-6, "{actual:?} != {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_rect_is_flat_from_edge_to_edge() {
+        let rect = Rect::new(0., 0., 1920., 1080.);
+        assert_part(flat_interior(rect, -1., None), [0., 0., 1., 1.]);
+    }
+
+    #[test]
+    fn a_rounded_card_keeps_the_corner_ring() {
+        let rect = Rect::new(0., 0., 800., 600.);
+        let part = flat_interior(rect, 26., None);
+        assert_part(part, [28. / 800., 28. / 600., 772. / 800., 572. / 600.]);
+    }
+
+    #[test]
+    fn a_small_rounded_rect_stays_one_batch() {
+        let rect = Rect::new(0., 0., 100., 100.);
+        assert!(flat_interior(rect, 26., None).is_none());
+    }
+
+    #[test]
+    fn a_fade_band_clips_the_flat_height() {
+        let rect = Rect::new(0., 100., 800., 600.);
+        let part = flat_interior(rect, 26., Some([0., 150., 400., 1080.]));
+        assert_part(part, [28. / 800., 50. / 600., 772. / 800., 300. / 600.]);
+    }
+
+    #[test]
+    fn a_baked_sprite_is_never_flat() {
+        let rect = Rect::new(0., 0., 1920., 1080.);
+        assert!(flat_interior(rect, -2., None).is_none());
     }
 }
