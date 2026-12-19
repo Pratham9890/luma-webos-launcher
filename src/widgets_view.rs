@@ -159,7 +159,7 @@ pub(super) fn home(out: &mut Scene, state: &State, assets: &Assets) {
 fn band(state: &State) -> Vec<(Target, Kind, Rect)> {
     use crate::state as st;
     /// Columns left for widgets; the greeting keeps the rest.
-    const COLUMNS: usize = 4;
+    const COLUMNS: usize = 3;
     let prefs = &state.preferences.widgets;
     let blocks = prefs.blocks.iter().enumerate().map(|(i, b)| {
         let columns = if b.size == Size::S { 1 } else { 2 };
@@ -181,15 +181,16 @@ fn band(state: &State) -> Vec<(Target, Kind, Rect)> {
             used <= COLUMNS
         })
         .collect();
-    let pitch = st::HOME_GRID_TILE.0 + st::HOME_GRID_GAP;
+    let pitch = st::HOME_TILE_PITCH;
+    let gap = st::HOME_TILE_PITCH - st::HOME_TILE_WIDTH;
     let top = st::HOME_BAND_TOP - state.scroll - state.bounce_at(crate::state::BounceAxis::Page);
     let total: usize = shown.iter().map(|(_, _, columns)| columns).sum();
-    let mut x = st::HOME_STRIP_RIGHT + st::HOME_GRID_GAP - total as f32 * pitch;
+    let mut x = st::HOME_STRIP_RIGHT + gap - total as f32 * pitch;
     shown
         .into_iter()
         .map(|(target, kind, columns)| {
             let width = columns as f32 * pitch;
-            let rect = Rect::new(x, top, width - st::HOME_GRID_GAP, st::HOME_BAND_H);
+            let rect = Rect::new(x, top, width - gap, st::HOME_BAND_H);
             x += width;
             (target, kind, rect)
         })

@@ -160,6 +160,13 @@
     "zh": "收藏",
     "pt": "Favoritos"
   },
+  "moreApps": {
+    "en": "More apps",
+    "de": "Weitere Apps",
+    "es": "Más apps",
+    "zh": "更多应用",
+    "pt": "Mais apps"
+  },
   "allApps": {
     "en": "All",
     "de": "Alle",

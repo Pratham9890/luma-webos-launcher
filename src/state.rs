@@ -51,17 +51,11 @@ pub const HOME_VIEWPORT_LEFT: f32 = 0.;
 pub const HOME_VIEWPORT_RIGHT: f32 = 1920.;
 pub const HOME_TILE_WIDTH: f32 = 270.;
 pub const HOME_TILE_PITCH: f32 = 296.4;
-/// The all-apps Home: a low band with the greeting and the widgets, then every
-/// app in smaller tiles. Four rows of seven fit without scrolling.
+/// The all-apps Home: a low band with the greeting and the widgets, then the
+/// favorites and, further down, every other app in the same tiles.
 pub const HOME_BAND_TOP: f32 = 172.;
 pub const HOME_BAND_H: f32 = 188.;
-pub const HOME_GRID_TOP: f32 = 392.;
-pub const HOME_GRID_COLUMNS: usize = 7;
-pub const HOME_GRID_GAP: f32 = 20.;
-pub const HOME_GRID_TILE: (f32, f32) = (
-    (HOME_STRIP_RIGHT - HOME_STRIP_LEFT - 6. * HOME_GRID_GAP) / HOME_GRID_COLUMNS as f32,
-    140.,
-);
+pub const HOME_GRID_TITLE: f32 = 392.;
 /// Home rows revealed from above keep their card top here (title above it).
 pub const HOME_REVEAL_TOP: f32 = 272.;
 const HOME_BOTTOM: f32 = 1080.;
@@ -1481,16 +1475,19 @@ impl State {
                 .filter_map(|id| self.inventory.apps.iter().find(|app| &app.id == id))
                 .collect();
         }
-        let query = self.query.to_lowercase();
+        // A search or category left open on the Apps page never thins out Home.
+        let (query, filter) = if self.home_grid() {
+            (String::new(), 0)
+        } else {
+            (self.query.to_lowercase(), self.filter)
+        };
         let mut apps: Vec<_> = self
             .inventory
             .apps
             .iter()
             .filter(|app| {
-                self.preferences.hidden.contains(&app.id) == (self.filter == 5)
-                    && (self.filter == 0
-                        || self.filter == 5
-                        || app.category == CATEGORIES[self.filter - 1])
+                self.preferences.hidden.contains(&app.id) == (filter == 5)
+                    && (filter == 0 || filter == 5 || app.category == CATEGORIES[filter - 1])
                     && app.title.to_lowercase().contains(&query)
             })
             .collect();
@@ -1505,6 +1502,35 @@ impl State {
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
         apps
+    }
+
+    /// The rows of the all-apps Home as index ranges into `apps()`, and how many
+    /// of those rows hold favorites. The other apps always start a new row.
+    pub fn home_rows(&self) -> (Vec<std::ops::Range<usize>>, usize) {
+        let apps = self.apps();
+        let ids = self.preferences.favorites(&self.inventory.apps);
+        let favorites = apps.iter().take_while(|app| ids.contains(&app.id)).count();
+        let rows = |from: usize, to: usize| {
+            (from..to)
+                .step_by(APPS_COLUMNS)
+                .map(move |start| start..(start + APPS_COLUMNS).min(to))
+        };
+        (
+            rows(0, favorites)
+                .chain(rows(favorites, apps.len()))
+                .collect(),
+            favorites.div_ceil(APPS_COLUMNS),
+        )
+    }
+
+    /// Whether the focus is on the first app row of the all-apps Home.
+    pub fn home_first_row(&self) -> bool {
+        let Target::App(id) = &self.focus else {
+            return false;
+        };
+        let index = self.apps().iter().position(|app| &app.id == id);
+        let (rows, _) = self.home_rows();
+        index.is_some_and(|index| rows.first().is_some_and(|row| row.contains(&index)))
     }
 
     pub fn home_scroll_max(&self) -> f32 {
@@ -1891,7 +1917,8 @@ impl State {
                     | Target::Search
                     | Target::ClearSearch
                     | Target::Sidebar(_)
-            ) {
+            ) || (self.home_grid() && self.home_first_row())
+            {
                 self.scroll_goal = 0.;
             } else if control.scrollable {
                 let top = if self.page == Page::Settings
@@ -1912,8 +1939,6 @@ impl State {
                     164.8
                 } else if self.page == Page::SmartHome {
                     SMART_REVEAL_TOP
-                } else if self.home_grid() {
-                    HOME_GRID_TOP
                 } else if self.page == Page::Home {
                     // A row scrolled back in stops with its title below the
                     // clock and clear of the top fade.
@@ -2511,19 +2536,24 @@ impl State {
                 let apps = self.apps();
                 if let Some(index) = apps.iter().position(|app| &app.id == id) {
                     match direction {
-                        Direction::Up if self.home_grid() => {
-                            let next = match index.checked_sub(HOME_GRID_COLUMNS) {
-                                Some(above) => Target::App(apps[above].id.clone()),
-                                None => Target::Nav(0),
+                        Direction::Up | Direction::Down if self.home_grid() => {
+                            let (rows, _) = self.home_rows();
+                            let Some(row) = rows.iter().position(|row| row.contains(&index)) else {
+                                return vec![];
                             };
-                            self.focus(next, controls);
-                        }
-                        Direction::Down if self.home_grid() => {
-                            let next_row = (index / HOME_GRID_COLUMNS + 1) * HOME_GRID_COLUMNS;
-                            if next_row < apps.len() {
-                                let below = (index + HOME_GRID_COLUMNS).min(apps.len() - 1);
-                                let id = apps[below].id.clone();
-                                self.focus(Target::App(id), controls);
+                            let up = matches!(direction, Direction::Up);
+                            let next = if up {
+                                row.checked_sub(1).map(|above| &rows[above])
+                            } else {
+                                rows.get(row + 1)
+                            };
+                            // A shorter row takes the focus on its last card.
+                            let next = next.map(|next| {
+                                let column = (index - rows[row].start).min(next.len() - 1);
+                                Target::App(apps[next.start + column].id.clone())
+                            });
+                            if let Some(next) = next.or(up.then_some(Target::Nav(0))) {
+                                self.focus(next, controls);
                             }
                         }
                         Direction::Left | Direction::Right => {

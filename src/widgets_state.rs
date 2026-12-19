@@ -263,14 +263,7 @@ impl State {
             return Some(self.widget_edit_direction(direction, controls));
         }
         // Up from a Favorites card reaches the widget above it.
-        if let Target::App(id) = &self.focus
-            && self.home_grid()
-            && self
-                .apps()
-                .iter()
-                .position(|app| &app.id == id)
-                .is_some_and(|index| index >= crate::state::HOME_GRID_COLUMNS)
-        {
+        if matches!(self.focus, Target::App(_)) && self.home_grid() && !self.home_first_row() {
             // Lower rows of the grid go up one row, not to the band above it.
             return None;
         }

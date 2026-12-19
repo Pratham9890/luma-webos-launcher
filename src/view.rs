@@ -2202,11 +2202,9 @@ fn home_greeting(
 }
 
 /// Home with every app on it: a low band with the greeting and the widgets,
-/// then the apps, favorites first.
+/// the favorites, and the other apps below them.
 fn home_grid(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
-    use crate::state::{
-        HOME_BAND_H, HOME_BAND_TOP, HOME_GRID_COLUMNS, HOME_GRID_GAP, HOME_GRID_TILE, HOME_GRID_TOP,
-    };
+    use crate::state::{HOME_BAND_H, HOME_BAND_TOP, HOME_GRID_TITLE};
     let language = state.preferences.language;
     let scroll = state.scroll + state.bounce_at(crate::state::BounceAxis::Page);
     // The greeting keeps one size here whatever the size sliders say, so two
@@ -2240,18 +2238,18 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTim
     ambient_move(&mut out.draw[start..], state, 1100., 0., |_| 1.);
 
     let start = out.draw.len();
-    let top = HOME_GRID_TOP - scroll;
-    let pitch = HOME_GRID_TILE.0 + HOME_GRID_GAP;
+    let title = HOME_GRID_TITLE - scroll;
+    let top = title + SECTION_TITLE_H + SECTION_TITLE_GAP;
     let apps = state.apps();
     if state.loading && state.inventory.apps.is_empty() {
-        for index in 0..4 * HOME_GRID_COLUMNS {
-            let (row, column) = (index / HOME_GRID_COLUMNS, index % HOME_GRID_COLUMNS);
+        for index in 0..3 * APPS_COLUMNS {
+            let (row, column) = (index / APPS_COLUMNS, index % APPS_COLUMNS);
             out.shape(
                 Rect::new(
-                    84. + column as f32 * pitch,
-                    top + row as f32 * (HOME_GRID_TILE.1 + HOME_GRID_GAP),
-                    HOME_GRID_TILE.0,
-                    HOME_GRID_TILE.1,
+                    84. + column as f32 * GRID_PITCH,
+                    top + row as f32 * (FACE_HEIGHT + GRID_ROW_GAP),
+                    HOME_TILE_WIDTH,
+                    FACE_HEIGHT,
                 ),
                 19.2,
                 c(0xffffff, 0.06),
@@ -2264,7 +2262,7 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTim
             state,
             assets,
             EmptyState {
-                rect: Rect::new(84., top, 1752., 304.),
+                rect: Rect::new(84., title, 1752., 304.),
                 icon: "grid",
                 title: if error {
                     language.t("aLittleHelp")
@@ -2280,54 +2278,59 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTim
             },
         );
     }
-    app_grid(
-        out,
-        state,
-        assets,
-        &apps,
-        top,
-        GridLook {
-            columns: HOME_GRID_COLUMNS,
-            tile: HOME_GRID_TILE,
-            pitch,
-            row_gap: HOME_GRID_GAP,
-            names: state.preferences.show_home_names,
-            pinned: &[],
-        },
-    );
+    let (rows, favorite_rows) = state.home_rows();
+    let split = rows[..favorite_rows].last().map_or(0, |row| row.end);
+    let (mut y, mut visible_row) = (title, 0);
+    for (label, apps) in [
+        ("favoriteApps", &apps[..split]),
+        ("moreApps", &apps[split..]),
+    ] {
+        if apps.is_empty() {
+            continue;
+        }
+        if y + SECTION_TITLE_H >= MAIN_TOP && y <= state.main_bottom() {
+            let from = out.draw.len();
+            section_title(out, assets, language.t(label), y);
+            out.enter(from, state, 0.3, 22.);
+        }
+        (y, visible_row) = app_grid(
+            out,
+            state,
+            assets,
+            apps,
+            (y + SECTION_TITLE_H + SECTION_TITLE_GAP, visible_row),
+            state.preferences.show_home_names,
+            &[],
+        );
+        y += HOME_SECTION_GAP;
+    }
     // The screensaver sends the rows away downwards, left to right.
     ambient_move(&mut out.draw[start..], state, 0., 900., |r| {
         3. * (r.x / 1920.).clamp(0., 1.)
     });
 }
 
-/// Geometry and captions of an app grid; `pinned` apps carry a heart.
-struct GridLook<'a> {
-    columns: usize,
-    tile: (f32, f32),
-    pitch: f32,
-    row_gap: f32,
-    names: bool,
-    pinned: &'a [String],
-}
+/// Space between the last favorites row and the title of the other apps.
+const HOME_SECTION_GAP: f32 = 6.;
 
-/// Rows of app tiles from `top`, scroll included.
+/// Rows of app tiles from `top`, scroll included; `pinned` apps carry a heart.
+/// `visible_row` counts the rows already on screen above. Returns where the next
+/// row would start, and the new count.
 fn app_grid(
     out: &mut Scene,
     state: &State,
     assets: &Assets,
     apps: &[&App],
-    top: f32,
-    look: GridLook,
-) {
-    let GridLook { names, pinned, .. } = look;
-    let (width, height) = look.tile;
+    (top, mut visible_row): (f32, usize),
+    names: bool,
+    pinned: &[String],
+) -> (f32, usize) {
+    let (width, height) = (HOME_TILE_WIDTH, FACE_HEIGHT);
     let mut y = top;
     // Entrance wave: each visible card gets its own beat along the diagonal
     // (row + column), so the grid fills card by card instead of the first
     // eight cards and then everything else in one block.
-    let mut visible_row = 0;
-    for row in apps.chunks(look.columns) {
+    for row in apps.chunks(APPS_COLUMNS) {
         let row_height = height
             + if names {
                 18.4 + row
@@ -2339,7 +2342,7 @@ fn app_grid(
             };
         let mut row_visible = false;
         for (column, app) in row.iter().enumerate() {
-            let rect = Rect::new(84. + column as f32 * look.pitch, y, width, height);
+            let rect = Rect::new(84. + column as f32 * GRID_PITCH, y, width, height);
             let visible = rect.y + rect.h >= MAIN_TOP && rect.y <= state.main_bottom();
             row_visible |= visible;
             tile(
@@ -2358,8 +2361,9 @@ fn app_grid(
         if row_visible {
             visible_row += 1;
         }
-        y += row_height + look.row_gap;
+        y += row_height + GRID_ROW_GAP;
     }
+    (y, visible_row)
 }
 
 /// Favorites section title top and its row (title 38 + 20 gap).
@@ -2599,15 +2603,9 @@ fn library(out: &mut Scene, state: &State, assets: &Assets) {
         state,
         assets,
         &apps,
-        290. - s,
-        GridLook {
-            columns: APPS_COLUMNS,
-            tile: (270., FACE_HEIGHT),
-            pitch: GRID_PITCH,
-            row_gap: GRID_ROW_GAP,
-            names: state.preferences.show_app_names,
-            pinned: &favorites,
-        },
+        (290. - s, 0),
+        state.preferences.show_app_names,
+        &favorites,
     );
 }
 

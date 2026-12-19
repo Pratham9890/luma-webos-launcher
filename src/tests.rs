@@ -3519,40 +3519,68 @@ fn home_all_apps_lists_every_visible_app_like_the_apps_page() {
 fn home_grid_focus_moves_in_rows() {
     let mut state = ready();
     state.preferences.home_all_apps = true;
+    // Two favorites fill the first row; every other app starts a new row.
+    state.preferences.favorites = Some(vec!["netflix".into(), "youtube.leanback.v4".into()]);
     state.page = Page::Home;
     let ids: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
-    let columns = crate::state::HOME_GRID_COLUMNS;
-    assert!(
-        ids.len() > columns * 2,
-        "the demo inventory needs several rows"
+    let (rows, favorite_rows) = state.home_rows();
+    assert_eq!(rows[0], 0..2, "the two favorites share the first row");
+    assert_eq!(favorite_rows, 1, "both favorites fit one row");
+    assert!(rows.len() > 2, "the demo inventory needs several rows");
+
+    // Down from the second favorite keeps its column in the first row of others.
+    state.focus(Target::App(ids[1].clone()), &controls(&state));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(
+        state.focus,
+        Target::App(ids[3].clone()),
+        "the second card of the first row of other apps"
     );
 
-    state.focus(Target::App(ids[0].clone()), &controls(&state));
+    // Down between full rows keeps the column.
+    state.focus(Target::App(ids[3].clone()), &controls(&state));
     state.direction(Direction::Down, &controls(&state));
-    assert_eq!(state.focus, Target::App(ids[columns].clone()));
+    assert_eq!(state.focus, Target::App(ids[rows[2].start + 1].clone()));
+
+    // Down onto a shorter last row takes its last card: the column is missing.
+    let last_row = rows.len() - 1;
+    let column = rows[last_row].len();
+    assert!(column < rows[last_row - 1].len(), "the last row is shorter");
+    let above = ids[rows[last_row - 1].start + column].clone();
+    state.focus(Target::App(above), &controls(&state));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(
+        state.focus,
+        Target::App(ids[rows[last_row].start + column - 1].clone()),
+        "the last card of the short last row"
+    );
+
+    // The last row is a floor.
+    let last = ids.len() - 1;
+    state.focus(Target::App(ids[last].clone()), &controls(&state));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[last].clone()));
+
+    // Up from column 4 of the first row of others meets the shorter favorites
+    // row, so it lands on its last card.
+    let fifth = ids[rows[1].start + 4].clone();
+    state.focus(Target::App(fifth), &controls(&state));
     state.direction(Direction::Up, &controls(&state));
-    assert_eq!(state.focus, Target::App(ids[0].clone()));
+    assert_eq!(state.focus, Target::App(ids[1].clone()));
+
+    // No widget sits above the two-card favorites row, so Up leaves the grid.
+    state.focus(Target::App(ids[0].clone()), &controls(&state));
     state.direction(Direction::Up, &controls(&state));
     assert_eq!(state.focus, Target::Nav(0));
 
+    // Left and Right still wrap across the whole grid.
     state.focus(Target::App(ids[0].clone()), &controls(&state));
     state.direction(Direction::Left, &controls(&state));
-    assert_eq!(state.focus, Target::App(ids[ids.len() - 1].clone()));
+    assert_eq!(state.focus, Target::App(ids[last].clone()));
     state.direction(Direction::Right, &controls(&state));
     assert_eq!(state.focus, Target::App(ids[0].clone()));
     state.direction(Direction::Right, &controls(&state));
     assert_eq!(state.focus, Target::App(ids[1].clone()));
-
-    let last = ids.len() - 1;
-    state.focus(Target::App(ids[last].clone()), &controls(&state));
-    state.direction(Direction::Down, &controls(&state));
-    assert_eq!(
-        state.focus,
-        Target::App(ids[last].clone()),
-        "the last row is a floor"
-    );
-    state.direction(Direction::Up, &controls(&state));
-    assert_eq!(state.focus, Target::App(ids[last - columns].clone()));
 }
 
 #[test]
@@ -3588,17 +3616,102 @@ fn home_grid_scene_shows_every_app_below_the_widget_band() {
     for control in apps.iter().filter(|c| matches!(c.target, Target::App(_))) {
         assert!(widgets.iter().all(|w| w.rect.y + w.rect.h < control.rect.y));
     }
-    // Up from a lower row stays in the grid; only the first row reaches the band.
-    let last_column = crate::state::HOME_GRID_COLUMNS - 1;
-    let below = last_column + crate::state::HOME_GRID_COLUMNS;
-    state.focus(Target::App(ids[below].clone()), &apps);
+    // Up from a lower row stays in the grid and keeps its column.
+    let (rows, _) = state.home_rows();
+    let column = rows[1].len() - 1;
+    state.focus(Target::App(ids[rows[1].start + column].clone()), &apps);
     state.direction(Direction::Up, &controls(&state));
-    assert_eq!(state.focus, Target::App(ids[last_column].clone()));
+    assert_eq!(
+        state.focus,
+        Target::App(ids[rows[0].start + column].clone()),
+        "up keeps the column inside the grid"
+    );
+
+    // Up from a first-row card that really has a widget above its centre
+    // reaches that widget.
+    let bands: Vec<_> = apps
+        .iter()
+        .filter(|control| matches!(control.target, Target::Widget(_) | Target::WidgetText(_)))
+        .collect();
+    let mut under_band = None;
+    for index in rows[0].clone() {
+        let card = apps
+            .iter()
+            .find(|control| control.target == Target::App(ids[index].clone()));
+        let Some(card) = card else { continue };
+        let (centre, _) = card.rect.center();
+        let above = bands.iter().any(|band| {
+            band.rect.y + band.rect.h < card.rect.y
+                && band.rect.x <= centre
+                && centre <= band.rect.x + band.rect.w
+        });
+        if above {
+            under_band = Some(index);
+            break;
+        }
+    }
+    let index = under_band.expect("a first-row card under the widget band");
+    state.focus(Target::App(ids[index].clone()), &apps);
     state.direction(Direction::Up, &controls(&state));
     assert!(matches!(
         state.focus,
         Target::Widget(_) | Target::WidgetText(_)
     ));
+}
+
+#[test]
+fn home_grid_uses_the_apps_page_tile_size() {
+    let mut state = ready();
+    state.preferences.home_all_apps = true;
+    state.preferences.show_home_names = false;
+    state.preferences.show_app_names = false;
+    state.page = Page::Home;
+    let first = state.apps()[0].id.clone();
+    let home_rect = controls(&state)
+        .into_iter()
+        .find(|control| control.target == Target::App(first.clone()))
+        .expect("the first app has a tile on Home")
+        .rect;
+    state.page = Page::Apps;
+    let apps_rect = controls(&state)
+        .into_iter()
+        .find(|control| control.target == Target::App(first.clone()))
+        .expect("the first app has a tile on the Apps page")
+        .rect;
+    assert_eq!(
+        (home_rect.w, home_rect.h),
+        (apps_rect.w, apps_rect.h),
+        "Home uses the Apps page tile size"
+    );
+}
+
+#[test]
+fn home_grid_scrolls_down_and_returns_to_the_top() {
+    let mut state = ready();
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    let ids: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    let apps = controls(&state);
+    let last = ids.len() - 1;
+    state.focus(Target::App(ids[last].clone()), &apps);
+    assert!(state.scroll_goal > 0., "the last app sits below the fold");
+    state.focus(Target::App(ids[0].clone()), &apps);
+    assert_eq!(state.scroll_goal, 0., "the first row is back at the top");
+}
+
+#[test]
+fn home_grid_ignores_a_search_left_on_the_apps_page() {
+    let mut state = ready();
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    let all: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    state.query = "zzz".into();
+    state.filter = 1;
+    let home: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    assert_eq!(home, all, "a stale search leaves Home alone");
+    assert_eq!(home.len(), state.inventory.apps.len());
+    state.page = Page::Apps;
+    assert!(state.apps().is_empty(), "the search applies on Apps");
 }
 
 #[test]
