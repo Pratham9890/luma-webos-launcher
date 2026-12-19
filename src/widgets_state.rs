@@ -263,6 +263,17 @@ impl State {
             return Some(self.widget_edit_direction(direction, controls));
         }
         // Up from a Favorites card reaches the widget above it.
+        if let Target::App(id) = &self.focus
+            && self.home_grid()
+            && self
+                .apps()
+                .iter()
+                .position(|app| &app.id == id)
+                .is_some_and(|index| index >= crate::state::HOME_GRID_COLUMNS)
+        {
+            // Lower rows of the grid go up one row, not to the band above it.
+            return None;
+        }
         if let Target::App(_) = &self.focus
             && matches!(direction, Direction::Up)
             && let Some(app) = rect_of(controls, &self.focus)
@@ -377,7 +388,9 @@ impl State {
                 if editing {
                     return Some(vec![]);
                 }
-                self.open_widget(b.kind, b.size)
+                // The band shows Smart Home as a summary: it opens the page.
+                let size = if self.home_grid() { Size::Text } else { b.size };
+                self.open_widget(b.kind, size)
             }
             Target::WidgetText(i) => {
                 let k = *self.preferences.widgets.text.get(i)?;
@@ -631,7 +644,11 @@ impl State {
 
     /// Holding OK on a widget starts edit mode; the pointer may then carry it.
     pub fn widget_hold(&mut self) -> bool {
-        if self.page != Page::Home || self.overlay.is_some() || !is_widget(&self.focus) {
+        if self.page != Page::Home
+            || self.home_grid()
+            || self.overlay.is_some()
+            || !is_widget(&self.focus)
+        {
             return false;
         }
         if let Target::WidgetTile(i, _) = self.focus {

@@ -154,6 +154,181 @@ pub(super) fn home(out: &mut Scene, state: &State, assets: &Assets) {
     }
 }
 
+/// Widgets of the all-apps Home, left to right: the same ones Home shows, each
+/// one or two tile columns wide and as low as the greeting beside them.
+fn band(state: &State) -> Vec<(Target, Kind, Rect)> {
+    use crate::state as st;
+    /// Columns left for widgets; the greeting keeps the rest.
+    const COLUMNS: usize = 4;
+    let prefs = &state.preferences.widgets;
+    let blocks = prefs.blocks.iter().enumerate().map(|(i, b)| {
+        let columns = if b.size == Size::S { 1 } else { 2 };
+        (Target::Widget(i), b.kind, columns)
+    });
+    let text = prefs
+        .text
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| (Target::WidgetText(i), *kind, 1));
+    let mut used = 0;
+    let shown: Vec<_> = blocks
+        .chain(text)
+        .filter(|(_, kind, _)| available(state, *kind))
+        .take_while(|(_, _, columns)| {
+            used += columns;
+            used <= COLUMNS
+        })
+        .collect();
+    let pitch = st::HOME_GRID_TILE.0 + st::HOME_GRID_GAP;
+    let top = st::HOME_BAND_TOP - state.scroll - state.bounce_at(crate::state::BounceAxis::Page);
+    let total: usize = shown.iter().map(|(_, _, columns)| columns).sum();
+    let mut x = st::HOME_STRIP_RIGHT + st::HOME_GRID_GAP - total as f32 * pitch;
+    shown
+        .into_iter()
+        .map(|(target, kind, columns)| {
+            let width = columns as f32 * pitch;
+            let rect = Rect::new(x, top, width - st::HOME_GRID_GAP, st::HOME_BAND_H);
+            x += width;
+            (target, kind, rect)
+        })
+        .collect()
+}
+/// Greeting wrap width on the all-apps Home: it stops 44 px before the widgets.
+pub(super) fn band_phrase_width(state: &State) -> f32 {
+    let left = band(state)
+        .first()
+        .map_or(crate::state::HOME_STRIP_RIGHT, |(_, _, r)| r.x);
+    left - 44. - crate::state::HOME_STRIP_LEFT
+}
+pub(super) fn home_band(out: &mut Scene, state: &State, assets: &Assets) {
+    for (target, kind, r) in band(state) {
+        let level = state.focus_level(&target);
+        match kind {
+            Kind::Weather => weather_band(out, state, assets, r),
+            _ => summary_band(out, state, assets, kind, r),
+        }
+        out.focus_ring(r, RADIUS, level, state);
+        out.control(target, r, true);
+    }
+}
+/// Any other widget in the band: its name over its one-line summary.
+fn summary_band(out: &mut Scene, state: &State, assets: &Assets, kind: Kind, r: Rect) {
+    out.glass(r, RADIUS);
+    let inner = r.inset(22.);
+    let style = ts(assets, 20., 500);
+    out.text(
+        kind.title(),
+        Rect::new(inner.x, inner.y, inner.w, 28.),
+        style,
+        c(0xffffff, 0.72),
+        false,
+    );
+    let (_, coin, mut runs) = text_item(state, kind);
+    if kind == Kind::Hdmi {
+        let name = hdmi_inputs(state).first().map(|i| input_name(state, i));
+        runs = vec![(name.unwrap_or_default(), WHITE)];
+    }
+    let mut y = inner.y + 46.;
+    if let Some(symbol) = coin {
+        coin_disc(out, assets, &symbol, inner.x + inner.w - 34., inner.y, 34.);
+    }
+    let style = ts(assets, 24., 600);
+    for (value, color) in runs {
+        out.text(
+            clip_weather_line(&value, inner.w, style, assets),
+            Rect::new(inner.x, y, inner.w, 34.),
+            style,
+            color,
+            false,
+        );
+        y += 38.;
+    }
+}
+/// Weather in the band: now on the left, the next hours on the right. The sky
+/// holds still, so Home has nothing to redraw while nobody touches it.
+fn weather_band(out: &mut Scene, state: &State, assets: &Assets, r: Rect) {
+    let (mood, reading) = weather_now(state);
+    sky_plate(out, state, assets, r, RADIUS, mood, true);
+    let Some(now) = reading else {
+        weather_missing(out, state, assets, r, true);
+        return;
+    };
+    let wide = r.w > 300.;
+    let x = r.x + 20.;
+    let side = if wide { 200. } else { r.w - 40. };
+    city_line(out, state, assets, x, r.y + 16., side, 18.);
+    let value = deg(state, now.temperature);
+    let big = td(assets, 60.);
+    lifted(
+        out,
+        &value,
+        Rect::new(x, r.y + 42., side, 72.),
+        big,
+        WHITE,
+        false,
+    );
+    out.icon(
+        assets,
+        hero_icon(mood, now),
+        Rect::new(x + width(assets, &value, big) + 12., r.y + 50., 56., 56.),
+        c(0xfff8ef, 1.),
+    );
+    let style = ts(assets, 20., 500);
+    lifted(
+        out,
+        &clip_weather_line(&condition_text(state, now), side, style, assets),
+        Rect::new(x, r.y + 116., side, 28.),
+        style,
+        WHITE,
+        false,
+    );
+    if let Some(hl) = high_low(state) {
+        lifted(
+            out,
+            &hl,
+            Rect::new(x, r.y + 145., side, 25.),
+            ts(assets, 18., 500),
+            c(0xffffff, 0.85),
+            false,
+        );
+    }
+    if !wide {
+        return;
+    }
+    let left = x + side + 12.;
+    let strip = Rect::new(left, r.y + 16., r.x + r.w - 16. - left, r.h - 32.);
+    out.shape(strip, w::inner_radius(RADIUS, 16.), c(0xffffff, 0.14));
+    let cell = (strip.w - 12.) / 4.;
+    for (i, hour) in now.hours.iter().take(4).enumerate() {
+        let x = strip.x + 6. + i as f32 * cell;
+        let label = hour.map_or_else(|| "--".to_owned(), |h| format!("{:02}:00", h.hour));
+        out.text(
+            label,
+            Rect::new(x, strip.y + 16., cell, 25.),
+            ts(assets, 18., 500),
+            c(0xffffff, 0.85),
+            true,
+        );
+        let Some(h) = hour else {
+            continue;
+        };
+        let look = synthetic(h.code, h.is_day, h.temperature);
+        out.icon(
+            assets,
+            condition_icon(weather::condition(look).icon),
+            Rect::new(x + (cell - 36.) / 2., strip.y + 56., 36., 36.),
+            c(0xfff8ef, 1.),
+        );
+        out.text(
+            deg(state, h.temperature),
+            Rect::new(x, strip.y + 108., cell, 30.),
+            ts(assets, 22., 600),
+            WHITE,
+            true,
+        );
+    }
+}
+
 /// One block at `r`. `index` is its place in preferences; PREVIEW draws it
 /// without focus or controls.
 pub(super) fn block(
@@ -339,7 +514,15 @@ fn city_line(out: &mut Scene, state: &State, assets: &Assets, x: f32, y: f32, ma
         false,
     );
 }
-fn sky_plate(out: &mut Scene, state: &State, assets: &Assets, r: Rect, radius: f32, mood: Mood) {
+fn sky_plate(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    r: Rect,
+    radius: f32,
+    mood: Mood,
+    still: bool,
+) {
     out.shadow(r, radius, 24., 8., 0.16);
     // The sky is translucent: frost under it so the wallpaper never shows through sharp.
     out.frost(r, radius);
@@ -350,30 +533,34 @@ fn sky_plate(out: &mut Scene, state: &State, assets: &Assets, r: Rect, radius: f
         radius,
         mood,
         state.page_started.elapsed().as_secs_f32(),
-        state.preferences.reduced_motion,
+        still || state.preferences.reduced_motion,
     );
     out.border(r, radius, 1., c(0xffffff, 0.14));
 }
 
+/// What the weather plate says while there is no reading.
+fn weather_missing(out: &mut Scene, state: &State, assets: &Assets, r: Rect, centered: bool) {
+    let message = if state.weather.loading {
+        "Updating forecast"
+    } else if state.preferences.weather_location.is_none() {
+        "Choose a city in Settings"
+    } else {
+        "Forecast unavailable"
+    };
+    let style = ts(assets, 22., 600);
+    out.text(
+        clip_weather_line(message, r.w - 44., style, assets),
+        Rect::new(r.x + 22., r.y + r.h / 2. - 16., r.w - 44., 32.),
+        style,
+        WHITE,
+        centered,
+    );
+}
 fn weather_block(out: &mut Scene, state: &State, assets: &Assets, size: Size, r: Rect) {
     let (mood, reading) = weather_now(state);
-    sky_plate(out, state, assets, r, RADIUS, mood);
+    sky_plate(out, state, assets, r, RADIUS, mood, false);
     let Some(now) = reading else {
-        let message = if state.weather.loading {
-            "Updating forecast"
-        } else if state.preferences.weather_location.is_none() {
-            "Choose a city in Settings"
-        } else {
-            "Forecast unavailable"
-        };
-        let style = ts(assets, 22., 600);
-        out.text(
-            clip_weather_line(message, r.w - 44., style, assets),
-            Rect::new(r.x + 22., r.y + r.h / 2. - 16., r.w - 44., 32.),
-            style,
-            WHITE,
-            size != Size::L,
-        );
+        weather_missing(out, state, assets, r, size != Size::L);
         return;
     };
     match size {
@@ -1741,7 +1928,7 @@ fn weather_detail(out: &mut Scene, state: &State, assets: &Assets, tab: usize) {
     let (mood, reading) = weather_now(state);
     let panel = Rect::new(48., 48., 1824., 984.);
     out.shadow(panel, 40., 80., 30., 0.5);
-    sky_plate(out, state, assets, panel, 40., mood);
+    sky_plate(out, state, assets, panel, 40., mood, false);
     out.draw.push(Draw::RoundedGradient(
         Rect::new(panel.x, panel.y + panel.h * 0.3, panel.w, panel.h * 0.7),
         40.,

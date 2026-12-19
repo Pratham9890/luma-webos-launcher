@@ -51,8 +51,17 @@ pub const HOME_VIEWPORT_LEFT: f32 = 0.;
 pub const HOME_VIEWPORT_RIGHT: f32 = 1920.;
 pub const HOME_TILE_WIDTH: f32 = 270.;
 pub const HOME_TILE_PITCH: f32 = 296.4;
-/// First row of the all-apps Home grid: the line of the Apps page's tabs.
-pub const HOME_GRID_TOP: f32 = 184.;
+/// The all-apps Home: a low band with the greeting and the widgets, then every
+/// app in smaller tiles. Four rows of seven fit without scrolling.
+pub const HOME_BAND_TOP: f32 = 172.;
+pub const HOME_BAND_H: f32 = 188.;
+pub const HOME_GRID_TOP: f32 = 392.;
+pub const HOME_GRID_COLUMNS: usize = 7;
+pub const HOME_GRID_GAP: f32 = 20.;
+pub const HOME_GRID_TILE: (f32, f32) = (
+    (HOME_STRIP_RIGHT - HOME_STRIP_LEFT - 6. * HOME_GRID_GAP) / HOME_GRID_COLUMNS as f32,
+    140.,
+);
 /// Home rows revealed from above keep their card top here (title above it).
 pub const HOME_REVEAL_TOP: f32 = 272.;
 const HOME_BOTTOM: f32 = 1080.;
@@ -2503,15 +2512,16 @@ impl State {
                 if let Some(index) = apps.iter().position(|app| &app.id == id) {
                     match direction {
                         Direction::Up if self.home_grid() => {
-                            let next = match index.checked_sub(APPS_COLUMNS) {
+                            let next = match index.checked_sub(HOME_GRID_COLUMNS) {
                                 Some(above) => Target::App(apps[above].id.clone()),
                                 None => Target::Nav(0),
                             };
                             self.focus(next, controls);
                         }
                         Direction::Down if self.home_grid() => {
-                            if (index / APPS_COLUMNS + 1) * APPS_COLUMNS < apps.len() {
-                                let below = (index + APPS_COLUMNS).min(apps.len() - 1);
+                            let next_row = (index / HOME_GRID_COLUMNS + 1) * HOME_GRID_COLUMNS;
+                            if next_row < apps.len() {
+                                let below = (index + HOME_GRID_COLUMNS).min(apps.len() - 1);
                                 let id = apps[below].id.clone();
                                 self.focus(Target::App(id), controls);
                             }

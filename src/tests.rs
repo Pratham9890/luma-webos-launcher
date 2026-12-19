@@ -3516,12 +3516,12 @@ fn home_all_apps_lists_every_visible_app_like_the_apps_page() {
 }
 
 #[test]
-fn home_grid_focus_moves_in_six_column_rows() {
+fn home_grid_focus_moves_in_rows() {
     let mut state = ready();
     state.preferences.home_all_apps = true;
     state.page = Page::Home;
     let ids: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
-    let columns = crate::state::APPS_COLUMNS;
+    let columns = crate::state::HOME_GRID_COLUMNS;
     assert!(
         ids.len() > columns * 2,
         "the demo inventory needs several rows"
@@ -3556,7 +3556,7 @@ fn home_grid_focus_moves_in_six_column_rows() {
 }
 
 #[test]
-fn home_grid_scene_has_a_control_for_every_app_and_no_home_widgets() {
+fn home_grid_scene_shows_every_app_below_the_widget_band() {
     let mut state = ready();
     state.preferences.home_all_apps = true;
     state.page = Page::Home;
@@ -3569,10 +3569,27 @@ fn home_grid_scene_has_a_control_for_every_app_and_no_home_widgets() {
             "missing control for {id}"
         );
     }
-    assert!(!apps.iter().any(|control| matches!(
-        control.target,
-        Target::VideoTitle | Target::Widget(_) | Target::WidgetTile(..) | Target::StackCard(..)
-    )));
+    assert!(
+        !apps
+            .iter()
+            .any(|control| matches!(control.target, Target::VideoTitle | Target::StackCard(..)))
+    );
+    let widgets: Vec<_> = apps
+        .iter()
+        .filter(|control| matches!(control.target, Target::Widget(_)))
+        .collect();
+    assert!(!widgets.is_empty());
+    for control in apps.iter().filter(|c| matches!(c.target, Target::App(_))) {
+        assert!(widgets.iter().all(|w| w.rect.y + w.rect.h < control.rect.y));
+    }
+    // Up from a lower row stays in the grid; only the first row reaches the band.
+    let last_column = crate::state::HOME_GRID_COLUMNS - 1;
+    let below = last_column + crate::state::HOME_GRID_COLUMNS;
+    state.focus(Target::App(ids[below].clone()), &apps);
+    state.direction(Direction::Up, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[last_column].clone()));
+    state.direction(Direction::Up, &controls(&state));
+    assert!(matches!(state.focus, Target::Widget(_)));
 }
 
 #[test]

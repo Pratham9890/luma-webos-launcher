@@ -759,7 +759,7 @@ pub fn scene_with_pill(
             .push(Draw::EdgeFade(Some([MAIN_TOP, 152.8, 2000., 2001.])));
     }
     match state.page {
-        Page::Home if state.home_grid() => home_grid(&mut out, state, assets),
+        Page::Home if state.home_grid() => home_grid(&mut out, state, assets, now),
         Page::Home => home(&mut out, state, assets, now),
         Page::Apps => library(&mut out, state, assets),
         Page::SmartHome => smart_home_view(&mut out, state, assets),
@@ -1960,96 +1960,22 @@ const PHRASE_W: f32 = 1140.;
 fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
     let language = state.preferences.language;
     let s = state.scroll + state.bounce_at(crate::state::BounceAxis::Page) - HOME_DROP;
-    // Weather gets a distinct TV-sized widget instead of reducing the greeting.
-    let shift = 0.0f32;
     let greeting_start = out.draw.len();
-    let mut greeting_bottom = 0.0f32;
-    let mut greeting_width = 900.0f32;
-    if state.preferences.greeting_style == crate::weather_phrases::GreetingStyle::Rude {
-        if let Some(phrase) = &state.rude_weather.current {
-            let fraction = state.rude_weather.changed_at.map_or(1., |started| {
-                motion::progress(started.elapsed().as_secs_f32(), 0.42)
-            });
-            if fraction < 1.
-                && !state.preferences.reduced_motion
-                && let Some(previous) = &state.rude_weather.previous
-            {
-                let _ = draw_rude_phrase(
-                    out,
-                    assets,
-                    previous,
-                    s,
-                    1. - fraction,
-                    PhraseLook {
-                        configured_accent: state
-                            .preferences
-                            .accent
-                            .use_headline
-                            .then(|| state.accent_colors()),
-                        sizes: (
-                            state.preferences.phrase_title_pct,
-                            state.preferences.phrase_subtitle_pct,
-                        ),
-                        wrap: widgets_view::phrase_width(state),
-                    },
-                );
-            }
-            (greeting_bottom, greeting_width) = draw_rude_phrase(
-                out,
-                assets,
-                phrase,
-                s,
-                if state.preferences.reduced_motion {
-                    1.
-                } else {
-                    fraction
-                },
-                PhraseLook {
-                    configured_accent: state
-                        .preferences
-                        .accent
-                        .use_headline
-                        .then(|| state.accent_colors()),
-                    sizes: (
-                        state.preferences.phrase_title_pct,
-                        state.preferences.phrase_subtitle_pct,
-                    ),
-                    wrap: widgets_view::phrase_width(state),
-                },
-            );
-        } else {
-            let greeting = language.greeting(now.hour(), &state.preferences.greeting_name);
-            out.text(
-                &greeting,
-                Rect::new(
-                    84.,
-                    PHRASE_TOP - shift - s,
-                    widgets_view::phrase_width(state),
-                    109.,
-                ),
-                text(99., 550, -0.055).display(true).leading(1.05),
-                WHITE,
-                false,
-            );
-        }
-    } else {
-        let greeting = language.greeting(now.hour(), &state.preferences.greeting_name);
-        out.text(
-            &greeting,
-            Rect::new(
-                84.,
-                PHRASE_TOP - shift - s,
-                widgets_view::phrase_width(state),
-                95.,
+    let (greeting_bottom, greeting_width) = home_greeting(
+        out,
+        state,
+        assets,
+        now,
+        s,
+        GreetingLook {
+            sizes: (
+                state.preferences.phrase_title_pct,
+                state.preferences.phrase_subtitle_pct,
             ),
-            text(90.4, 500, -0.065).display(true).leading(1.05),
-            WHITE,
-            false,
-        );
-    }
-    if greeting_bottom <= 0. {
-        greeting_bottom = PHRASE_TOP + 110. - s;
-    }
+            plain: 1.,
+            wrap: widgets_view::phrase_width(state),
+        },
+    );
     out.enter(greeting_start, state, 0.13, 32.);
     // Variant D video caption sits under the headline; its slot is always kept.
     let caption_y = greeting_bottom + 34.;
@@ -2216,22 +2142,116 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
     }
 }
 
-/// Home as a plain grid of every app, favorites first.
-fn home_grid(out: &mut Scene, state: &State, assets: &Assets) {
+/// Phrase title and subtitle percentages, plain greeting scale, wrap width.
+struct GreetingLook {
+    sizes: (u8, u8),
+    plain: f32,
+    wrap: f32,
+}
+
+/// The weather phrase or the plain greeting, at `PHRASE_TOP - s`. Returns its
+/// bottom and width.
+fn home_greeting(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    now: OffsetDateTime,
+    s: f32,
+    look: GreetingLook,
+) -> (f32, f32) {
+    let GreetingLook { sizes, plain, wrap } = look;
+    let rude = state.preferences.greeting_style == crate::weather_phrases::GreetingStyle::Rude;
+    if rude && let Some(phrase) = &state.rude_weather.current {
+        let accent = &state.preferences.accent;
+        let phrase_look = || PhraseLook {
+            configured_accent: accent.use_headline.then(|| state.accent_colors()),
+            sizes,
+            wrap,
+        };
+        let fraction = if state.preferences.reduced_motion {
+            1.
+        } else {
+            state.rude_weather.changed_at.map_or(1., |started| {
+                motion::progress(started.elapsed().as_secs_f32(), 0.42)
+            })
+        };
+        if fraction < 1.
+            && let Some(previous) = &state.rude_weather.previous
+        {
+            let _ = draw_rude_phrase(out, assets, previous, s, 1. - fraction, phrase_look());
+        }
+        return draw_rude_phrase(out, assets, phrase, s, fraction, phrase_look());
+    }
+    let greeting = state
+        .preferences
+        .language
+        .greeting(now.hour(), &state.preferences.greeting_name);
+    let (style, height) = if rude {
+        (text(99. * plain, 550, -0.055), 109.)
+    } else {
+        (text(90.4 * plain, 500, -0.065), 95.)
+    };
+    out.text(
+        &greeting,
+        Rect::new(84., PHRASE_TOP - s, wrap, height * plain),
+        style.display(true).leading(1.05),
+        WHITE,
+        false,
+    );
+    (PHRASE_TOP + 110. * plain - s, 900.)
+}
+
+/// Home with every app on it: a low band with the greeting and the widgets,
+/// then the apps, favorites first.
+fn home_grid(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
+    use crate::state::{
+        HOME_BAND_H, HOME_BAND_TOP, HOME_GRID_COLUMNS, HOME_GRID_GAP, HOME_GRID_TILE, HOME_GRID_TOP,
+    };
     let language = state.preferences.language;
-    let start = out.draw.len();
-    let top = crate::state::HOME_GRID_TOP;
     let scroll = state.scroll + state.bounce_at(crate::state::BounceAxis::Page);
+    // The greeting keeps one size here whatever the size sliders say, so two
+    // lines of it always fit the band; it sits in the middle of it.
+    let heading = assets.heading_pct.get() as f32 / 100.;
+    let body = assets.text_pct.get() as f32 / 100.;
+    let start = out.draw.len();
+    let band_top = HOME_BAND_TOP - scroll;
+    let (bottom, _) = home_greeting(
+        out,
+        state,
+        assets,
+        now,
+        PHRASE_TOP - band_top,
+        GreetingLook {
+            sizes: (
+                (5200. / (78. * heading)) as u8,
+                (2400. / (33. * body)) as u8,
+            ),
+            plain: 54. / (99. * heading),
+            wrap: widgets_view::band_phrase_width(state),
+        },
+    );
+    let drop = ((HOME_BAND_H - (bottom - band_top)) / 2.).max(0.);
+    motion::transform_group(&mut out.draw[start..], 0., drop, 1.);
+    out.enter(start, state, 0.13, 32.);
+    ambient_move(&mut out.draw[start..], state, -1100., 0., |_| 1.);
+    let start = out.draw.len();
+    widgets_view::home_band(out, state, assets);
+    out.enter(start, state, 0.21, 29.);
+    ambient_move(&mut out.draw[start..], state, 1100., 0., |_| 1.);
+
+    let start = out.draw.len();
+    let top = HOME_GRID_TOP - scroll;
+    let pitch = HOME_GRID_TILE.0 + HOME_GRID_GAP;
     let apps = state.apps();
     if state.loading && state.inventory.apps.is_empty() {
-        for index in 0..4 * APPS_COLUMNS {
-            let (row, column) = (index / APPS_COLUMNS, index % APPS_COLUMNS);
+        for index in 0..4 * HOME_GRID_COLUMNS {
+            let (row, column) = (index / HOME_GRID_COLUMNS, index % HOME_GRID_COLUMNS);
             out.shape(
                 Rect::new(
-                    84. + column as f32 * GRID_PITCH,
-                    top + row as f32 * (FACE_HEIGHT + GRID_ROW_GAP),
-                    270.,
-                    FACE_HEIGHT,
+                    84. + column as f32 * pitch,
+                    top + row as f32 * (HOME_GRID_TILE.1 + HOME_GRID_GAP),
+                    HOME_GRID_TILE.0,
+                    HOME_GRID_TILE.1,
                 ),
                 19.2,
                 c(0xffffff, 0.06),
@@ -2244,7 +2264,7 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets) {
             state,
             assets,
             EmptyState {
-                rect: Rect::new(84., 259.2, 1752., 304.),
+                rect: Rect::new(84., top, 1752., 304.),
                 icon: "grid",
                 title: if error {
                     language.t("aLittleHelp")
@@ -2265,9 +2285,15 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets) {
         state,
         assets,
         &apps,
-        top - scroll,
-        state.preferences.show_home_names,
-        &[],
+        top,
+        GridLook {
+            columns: HOME_GRID_COLUMNS,
+            tile: HOME_GRID_TILE,
+            pitch,
+            row_gap: HOME_GRID_GAP,
+            names: state.preferences.show_home_names,
+            pinned: &[],
+        },
     );
     // The screensaver sends the rows away downwards, left to right.
     ambient_move(&mut out.draw[start..], state, 0., 900., |r| {
@@ -2275,34 +2301,45 @@ fn home_grid(out: &mut Scene, state: &State, assets: &Assets) {
     });
 }
 
-/// Rows of app tiles from `top` (scroll included); `pinned` apps carry a heart.
+/// Geometry and captions of an app grid; `pinned` apps carry a heart.
+struct GridLook<'a> {
+    columns: usize,
+    tile: (f32, f32),
+    pitch: f32,
+    row_gap: f32,
+    names: bool,
+    pinned: &'a [String],
+}
+
+/// Rows of app tiles from `top`, scroll included.
 fn app_grid(
     out: &mut Scene,
     state: &State,
     assets: &Assets,
     apps: &[&App],
     top: f32,
-    names: bool,
-    pinned: &[String],
+    look: GridLook,
 ) {
+    let GridLook { names, pinned, .. } = look;
+    let (width, height) = look.tile;
     let mut y = top;
     // Entrance wave: each visible card gets its own beat along the diagonal
     // (row + column), so the grid fills card by card instead of the first
     // eight cards and then everything else in one block.
     let mut visible_row = 0;
-    for row in apps.chunks(APPS_COLUMNS) {
-        let row_height = FACE_HEIGHT
+    for row in apps.chunks(look.columns) {
+        let row_height = height
             + if names {
                 18.4 + row
                     .iter()
-                    .map(|app| caption_height(state, assets, app, 270.))
+                    .map(|app| caption_height(state, assets, app, width))
                     .fold(49.28, f32::max)
             } else {
                 0.
             };
         let mut row_visible = false;
         for (column, app) in row.iter().enumerate() {
-            let rect = Rect::new(84. + column as f32 * GRID_PITCH, y, 270., FACE_HEIGHT);
+            let rect = Rect::new(84. + column as f32 * look.pitch, y, width, height);
             let visible = rect.y + rect.h >= MAIN_TOP && rect.y <= state.main_bottom();
             row_visible |= visible;
             tile(
@@ -2321,7 +2358,7 @@ fn app_grid(
         if row_visible {
             visible_row += 1;
         }
-        y += row_height + GRID_ROW_GAP;
+        y += row_height + look.row_gap;
     }
 }
 
@@ -2557,8 +2594,21 @@ fn library(out: &mut Scene, state: &State, assets: &Assets) {
             },
         );
     }
-    let names = state.preferences.show_app_names;
-    app_grid(out, state, assets, &apps, 290. - s, names, &favorites);
+    app_grid(
+        out,
+        state,
+        assets,
+        &apps,
+        290. - s,
+        GridLook {
+            columns: APPS_COLUMNS,
+            tile: (270., FACE_HEIGHT),
+            pitch: GRID_PITCH,
+            row_gap: GRID_ROW_GAP,
+            names: state.preferences.show_app_names,
+            pinned: &favorites,
+        },
+    );
 }
 
 struct Row<'a> {
