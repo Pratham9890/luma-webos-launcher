@@ -543,6 +543,8 @@ pub struct Renderer {
     artwork_variants: HashMap<String, String>,
     vertices: Vec<f32>,
     batches: Vec<Batch>,
+    // Second vertex buffer for merge_batches, swapped with `vertices` each frame.
+    regrouped: Vec<f32>,
     clip: Option<Rect>,
     fade: Option<[f32; 4]>,
     round: Option<(Rect, f32)>,
@@ -557,6 +559,8 @@ pub struct Renderer {
     prof_old: bool,
     // LUMA_PROF_NOFLAT: draw interiors with the full paint program, for A/B timing.
     prof_noflat: bool,
+    // LUMA_PROF_NOMERGE: draw the batches as built, for A/B timing against the merge.
+    prof_nomerge: bool,
     // Areas that opaque draws later in this frame will overwrite (see render).
     holes: Vec<Rect>,
     // Blurred 240x135 RGBA of each frost source, for baked plate variants.
@@ -740,6 +744,7 @@ impl Renderer {
             artwork_variants: HashMap::new(),
             vertices: Vec::with_capacity(65536),
             batches: Vec::new(),
+            regrouped: Vec::new(),
             clip: None,
             fade: None,
             round: None,
@@ -760,6 +765,7 @@ impl Renderer {
             prof_finish: std::env::var_os("LUMA_PROF_FINISH").is_some_and(|v| v == "1"),
             prof_old: std::env::var_os("LUMA_PROF_OLD").is_some_and(|v| v == "1"),
             prof_noflat: std::env::var_os("LUMA_PROF_NOFLAT").is_some_and(|v| v == "1"),
+            prof_nomerge: std::env::var_os("LUMA_PROF_NOMERGE").is_some_and(|v| v == "1"),
             holes: Vec::new(),
             frost_pixels: HashMap::new(),
             cameras: HashMap::new(),
@@ -1029,7 +1035,10 @@ impl Renderer {
         if added == 0 {
             return;
         }
-        if let Some(batch) = self.batches.last_mut() {
+        // merge_batches groups the single pieces better than this can.
+        if (self.prof_old || self.prof_nomerge)
+            && let Some(batch) = self.batches.last_mut()
+        {
             let same_clip = match (batch.clip, self.clip) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h,
@@ -1066,6 +1075,91 @@ impl Renderer {
             fade: self.fade,
             round: self.round,
         });
+    }
+
+    /// Draw the frame's paint batches in fewer calls: pieces that don't overlap
+    /// are sorted by texture and program, so a grid of cards takes a few draws
+    /// instead of several per card. The picture is the same.
+    fn merge_batches(&mut self) {
+        if self.prof_old || self.prof_nomerge || self.batches.len() < 3 {
+            return;
+        }
+        let capacity = self.batches.len();
+        let mut items: Vec<Option<(PaintKey, [f32; 4])>> = Vec::with_capacity(capacity);
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(capacity);
+        for batch in &self.batches {
+            let BatchKind::Paint {
+                texture,
+                start,
+                count,
+                crisp,
+                underlay,
+                flat,
+            } = &batch.kind
+            else {
+                items.push(None);
+                spans.push(None);
+                continue;
+            };
+            let range = *start * 14..(*start + *count) * 14;
+            let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for vertex in self.vertices[range].chunks_exact(14) {
+                bounds[0] = bounds[0].min(vertex[0]);
+                bounds[1] = bounds[1].min(vertex[1]);
+                bounds[2] = bounds[2].max(vertex[0]);
+                bounds[3] = bounds[3].max(vertex[1]);
+            }
+            let key = PaintKey {
+                texture: *texture,
+                crisp: *crisp,
+                underlay: *underlay,
+                flat: *flat,
+                clip: batch.clip.map(sides),
+                fade: batch.fade,
+                round: batch.round.map(|(rect, radius)| (sides(rect), radius)),
+            };
+            items.push(Some((key, bounds)));
+            spans.push(Some((*start, *count)));
+        }
+        let groups = regroup(&items);
+        if groups.iter().all(|group| group.len() == 1) {
+            return;
+        }
+        let mut slots: Vec<Option<Batch>> = std::mem::take(&mut self.batches)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut regrouped = std::mem::take(&mut self.regrouped);
+        regrouped.clear();
+        let mut batches = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let Some(mut batch) = slots[group[0]].take() else {
+                continue;
+            };
+            let start = regrouped.len() / 14;
+            let mut count = 0;
+            for member in group {
+                let Some((from, length)) = spans[*member] else {
+                    continue;
+                };
+                regrouped.extend_from_slice(&self.vertices[from * 14..(from + length) * 14]);
+                count += length;
+            }
+            if let Some((key, _)) = &items[group[0]] {
+                batch.kind = BatchKind::Paint {
+                    texture: key.texture,
+                    start,
+                    count,
+                    crisp: key.crisp,
+                    underlay: key.underlay,
+                    flat: key.flat,
+                };
+            }
+            batches.push(batch);
+        }
+        std::mem::swap(&mut self.vertices, &mut regrouped);
+        self.regrouped = regrouped;
+        self.batches = batches;
     }
 
     /// Two slanted half-bands (clear → peak → clear). Every vertex carries the
@@ -2524,6 +2618,7 @@ impl Renderer {
         }
         self.stats.build_ms = started.elapsed().as_secs_f64() * 1000.;
         self.bake_sprites();
+        self.merge_batches();
         let Viewport {
             x: vx,
             y: vy,
@@ -3079,6 +3174,61 @@ fn intersect(a: Rect, b: Rect) -> Rect {
         (a.y + a.h).min(b.y + b.h) - y,
     )
 }
+/// The state a paint batch draws with.
+#[derive(PartialEq)]
+struct PaintKey {
+    texture: GLuint,
+    crisp: bool,
+    underlay: bool,
+    flat: bool,
+    clip: Option<[f32; 4]>,
+    fade: Option<[f32; 4]>,
+    round: Option<([f32; 4], f32)>,
+}
+fn sides(rect: Rect) -> [f32; 4] {
+    [rect.x, rect.y, rect.w, rect.h]
+}
+fn boxes_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+/// Item indices in draw order, grouped into single draws. Every item goes on the
+/// lowest layer above all earlier items it touches, so a layer holds only pieces
+/// that don't overlap and can be drawn in any order: there, equal keys share a
+/// group. A None (text or vector mesh) is a barrier nothing moves across.
+fn regroup<K: PartialEq>(items: &[Option<(K, [f32; 4])>]) -> Vec<Vec<usize>> {
+    let mut layers: Vec<Vec<Vec<usize>>> = Vec::new();
+    let mut placed: Vec<([f32; 4], usize)> = Vec::new();
+    let mut floor = 0;
+    for (index, item) in items.iter().enumerate() {
+        let Some((key, [x0, y0, x1, y1])) = item else {
+            layers.push(vec![vec![index]]);
+            floor = layers.len();
+            placed.clear();
+            continue;
+        };
+        let grown = [x0 - 1., y0 - 1., x1 + 1., y1 + 1.];
+        let mut layer = floor;
+        for (bounds, below) in &placed {
+            if *below >= layer && boxes_overlap(*bounds, grown) {
+                layer = below + 1;
+            }
+        }
+        placed.push(([*x0, *y0, *x1, *y1], layer));
+        if layer == layers.len() {
+            layers.push(Vec::new());
+        }
+        let same = layers[layer].iter_mut().find(|group| {
+            let first = items[group[0]].as_ref();
+            first.is_some_and(|(other, _)| other == key)
+        });
+        if let Some(group) = same {
+            group.push(index);
+        } else {
+            layers[layer].push(vec![index]);
+        }
+    }
+    layers.into_iter().flatten().collect()
+}
 /// The part of `rect` whose fragments need no corner, border or fade maths, in
 /// rect-normalized coordinates. None when no such part is worth a batch: a
 /// baked sprite, a quad too small to pay for the split, a degenerate fade band,
@@ -3592,7 +3742,7 @@ mod atlas_tests {
 
 #[cfg(test)]
 mod flat_tests {
-    use super::{Rect, flat_interior};
+    use super::{Rect, flat_interior, regroup};
 
     fn assert_part(actual: Option<[f32; 4]>, expected: [f32; 4]) {
         let actual = actual.expect("expected a flat interior");
@@ -3631,5 +3781,52 @@ mod flat_tests {
     fn a_baked_sprite_is_never_flat() {
         let rect = Rect::new(0., 0., 1920., 1080.);
         assert!(flat_interior(rect, -2., None).is_none());
+    }
+
+    #[test]
+    fn non_overlapping_cards_share_one_group_per_key() {
+        let items: Vec<Option<(&str, [f32; 4])>> = (0..6)
+            .map(|index| {
+                let key = if index % 2 == 0 { "a" } else { "b" };
+                let x = (index / 2) as f32 * 20.;
+                Some((key, [x, 0., x + 16., 10.]))
+            })
+            .collect();
+        assert_eq!(regroup(&items), vec![vec![0, 2, 4], vec![1, 3, 5]]);
+    }
+
+    #[test]
+    fn cards_of_three_stacked_pieces_take_three_groups() {
+        // Plate, picture and border of each card share one box.
+        let items: Vec<Option<(&str, [f32; 4])>> = (0..9)
+            .map(|index| {
+                let key = ["plate", "picture", "plate"][index % 3];
+                let x = (index / 3) as f32 * 20.;
+                Some((key, [x, 0., x + 16., 10.]))
+            })
+            .collect();
+        let expected = vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5, 8]];
+        assert_eq!(regroup(&items), expected);
+    }
+
+    #[test]
+    fn an_item_stays_out_of_a_group_it_overlaps() {
+        let items = [
+            Some(("a", [0., 0., 10., 10.])),
+            Some(("b", [50., 0., 60., 10.])),
+            Some(("a", [0., 0., 55., 10.])),
+        ];
+        // The first two don't touch; the third lies over both.
+        assert_eq!(regroup(&items), vec![vec![0], vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn a_barrier_keeps_equal_keys_apart() {
+        let items = [
+            Some(("a", [0., 0., 10., 10.])),
+            None,
+            Some(("a", [0., 0., 10., 10.])),
+        ];
+        assert_eq!(regroup(&items), vec![vec![0], vec![1], vec![2]]);
     }
 }
