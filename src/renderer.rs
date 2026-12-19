@@ -1437,7 +1437,12 @@ impl Renderer {
 
     /// The baked icon for `rect` and the pixel it starts at, once its size has
     /// settled. Icons keep their sub-pixel position to a quarter of a pixel.
-    fn icon_sprite(&mut self, path: &str, rect: Rect, unit: [f32; 2]) -> Option<(Sprite, [i32; 2])> {
+    fn icon_sprite(
+        &mut self,
+        path: &str,
+        rect: Rect,
+        unit: [f32; 2],
+    ) -> Option<(Sprite, [i32; 2])> {
         let (frame, scale) = (self.frame, self.atlas.scale);
         let size = [rect.w.to_bits(), rect.h.to_bits()];
         if !self.icons.contains_key(path) {
@@ -3438,9 +3443,10 @@ mod atlas_tests {
             };
             assert!(x >= 0 && y >= 0 && x + w <= ATLAS_SIZE[0] && y + h <= ATLAS_SIZE[1]);
             assert!(
-                slots
-                    .iter()
-                    .all(|s| x >= s[0] + s[2] || s[0] >= x + w || y >= s[1] + s[3] || s[1] >= y + h)
+                slots.iter().all(|s| x >= s[0] + s[2]
+                    || s[0] >= x + w
+                    || y >= s[1] + s[3]
+                    || s[1] >= y + h)
             );
             slots.push([x, y, w, h]);
         }
