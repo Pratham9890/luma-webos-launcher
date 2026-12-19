@@ -105,6 +105,9 @@ bool smp_payload_load(char *out, size_t out_len, const smp_load_params *params) 
 
     strbuf_addf(&sb, "}");/* externalStreamingInfo */
 
+    /* Without this the pipeline keeps waiting for an audio stream that never comes. */
+    strbuf_addf(&sb, ",\"needAudio\":%s", params->has_audio ? "true" : "false");
+
     if (params->low_latency) {
         /*
          * Of the three low-latency levers, only the buffer levels above are universal.

@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 typedef struct LumaHW {
     char window[128];
@@ -17,6 +19,7 @@ typedef struct LumaHW {
     int width, height;
     unsigned long packets;
     unsigned long retry_count;
+    int64_t last_frames,last_backwards,last_dropped;
     FILE *log;
 } LumaHW;
 static void report(LumaHW *ctx,const char *text) {
@@ -64,8 +67,11 @@ void *luma_hw_open(const char *app_id,int width,int height,const char *codec) {
     smp_load_params params={0};
     params.app_id=app_id;params.has_video=true;params.video_codec=codec && !strcmp(codec,"H265") ? "H265" : "H264";
     params.video_width=width;params.video_height=height;
-    params.video_fps_num=30;params.video_fps_den=1;params.has_audio=false;
+    params.video_fps_num=60;params.video_fps_den=1;params.has_audio=false;
     params.pause_at_decode_time=true;params.low_latency=false;
+    // On-TV experiment without a rebuild: this file switches the start-up hold off.
+    struct stat st;
+    if(stat("/media/developer/com.denisefremov.luma/smp-no-hold",&st)==0)params.pause_at_decode_time=false;
     report(ctx,"SMP Load begin");
     if(!smp_player_load(ctx->player,&params)){report(ctx,"smp_player_load refused");goto fail;}
     report(ctx,"Hardware SMP Load accepted");
@@ -113,4 +119,41 @@ void luma_hw_close(void *opaque) {
     if(ctx->window[0])SDL_webOSDestroyExportedWindow(ctx->window);
     if(ctx->log)fclose(ctx->log);
     free(ctx);
+}
+// Frames on screen. Some firmwares never report FRAMEREADY; there the loaded
+// pipeline with a healthy number of accepted packets has to do.
+int64_t luma_hw_frames_rendered(void *opaque) {
+    LumaHW *ctx=opaque;
+    if(!ctx||!ctx->player||smp_player_errored(ctx->player))return 0;
+    int64_t rendered=0,backwards=0,dropped=0;bool loaded=false;
+    smp_player_counts(ctx->player,&rendered,&backwards,&dropped,&loaded);
+    if(rendered>0)return rendered;
+    return loaded && ctx->packets>40 ? (int64_t)ctx->packets : 0;
+}
+// The normal pipeline orders and times frames itself.
+int luma_hw_set_drop_threshold(void *opaque,int threshold) {(void)opaque;(void)threshold;return 0;}
+// One line per second, same file and cap as the NDL player.
+void luma_hw_metrics(void *opaque,int index,const char *source,const char *codec,
+                     unsigned au,unsigned retries,unsigned errors,double avg_late_ms,
+                     double max_late_ms,size_t max_au) {
+    LumaHW *ctx=opaque;
+    if(!ctx||!ctx->player)return;
+    const char *path="/media/developer/com.denisefremov.luma/luma-video-metrics.log";
+    struct stat st;
+    if(stat(path,&st)==0 && st.st_size>1024*1024)
+        rename(path,"/media/developer/com.denisefremov.luma/luma-video-metrics.prev.log");
+    FILE *f=fopen(path,"a");
+    if(!f)return;
+    int64_t rendered=0,backwards=0,dropped=0;bool loaded=false;
+    smp_player_counts(ctx->player,&rendered,&backwards,&dropped,&loaded);
+    struct timespec now={0};
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    fprintf(f,"SMP t_ms=%lld idx=%d src=%s codec=%s au=%u retry=%u error=%u late_avg_ms=%.2f "
+            "late_max_ms=%.2f max_au=%lu loaded=%d shown=%lld backwards=%lld dropped=%lld\n",
+            (long long)now.tv_sec*1000+now.tv_nsec/1000000,index,source,codec,au,retries,errors,
+            avg_late_ms,max_late_ms,(unsigned long)max_au,(int)loaded,
+            (long long)(rendered-ctx->last_frames),(long long)(backwards-ctx->last_backwards),
+            (long long)(dropped-ctx->last_dropped));
+    fclose(f);
+    ctx->last_frames=rendered;ctx->last_backwards=backwards;ctx->last_dropped=dropped;
 }

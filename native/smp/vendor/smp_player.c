@@ -33,6 +33,9 @@ struct smp_player {
     bool playing;
     int64_t start_ns;
     int64_t frames_rendered;
+    int64_t last_rendered_pts;
+    int64_t frames_backwards;
+    int64_t frames_dropped;
 };
 
 static void plane_noop_post_load(void *self, const smp_load_params *params) {
@@ -269,6 +272,16 @@ bool smp_player_errored(smp_player *player) {
     return errored;
 }
 
+void smp_player_counts(smp_player *player, int64_t *rendered, int64_t *backwards,
+                       int64_t *dropped, bool *load_completed) {
+    pthread_mutex_lock(&player->lock);
+    *rendered = player->frames_rendered;
+    *backwards = player->frames_backwards;
+    *dropped = player->frames_dropped;
+    *load_completed = player->load_completed;
+    pthread_mutex_unlock(&player->lock);
+}
+
 static void load_callback(int type, int64_t num_value, const char *str_value, void *user) {
     smp_player *player = user;
 
@@ -305,6 +318,10 @@ static void load_callback(int type, int64_t num_value, const char *str_value, vo
             pthread_mutex_lock(&player->lock);
             int64_t start = player->start_ns;
             int64_t n = player->frames_rendered++;
+            if (n > 0 && num_value < player->last_rendered_pts) {
+                player->frames_backwards++;
+            }
+            player->last_rendered_pts = num_value;
             pthread_mutex_unlock(&player->lock);
             if (n == 0) {
                 /* The first picture to reach the screen. Its own timestamp says how much
@@ -365,7 +382,9 @@ static void load_callback(int type, int64_t num_value, const char *str_value, vo
              * synchronous and therefore actionable; this event is not. */
             break;
         case SMP_EVENT_DROPPED_FRAME:
-            fprintf(stderr, "[smp] dropped frame\n");
+            pthread_mutex_lock(&player->lock);
+            player->frames_dropped++;
+            pthread_mutex_unlock(&player->lock);
             break;
         default:
             break;

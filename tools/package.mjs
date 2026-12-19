@@ -135,6 +135,7 @@ if (!(await fs.readdir(path.join(stage, 'lib'))).includes(sdlName)) {
   await copyLibrary(path.join(runtime, 'lib'), sdlName);
 }
 await copyLibrary(hwDir, 'libluma_hwplayer.so');
+await copyLibrary(hwDir, 'libluma_smpplayer.so');
 await copyLibrary(hwDir, 'libluma_cinema.so');
 await fs.cp(path.join(root, 'assets/licenses'), path.join(stage, 'licenses'), { recursive: true });
 await fs.writeFile(path.join(stage, 'appinfo.json'), `${JSON.stringify(manifest, null, 2)}\n`);

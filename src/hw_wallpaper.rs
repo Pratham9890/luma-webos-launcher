@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -83,6 +83,8 @@ impl H264Tuning {
     }
 }
 
+const NDL_PLAYER: &str = "libluma_hwplayer.so";
+
 static TRANSITION_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 /// Write bounded, monotonic transition timing without touching the UI thread's
@@ -131,7 +133,8 @@ impl Drop for Prepared {
         }
     }
 }
-pub struct Player {
+/// One of the two native players; both export the same C interface.
+struct Driver {
     lib: *mut c_void,
     open: Open,
     feed: Feed,
@@ -140,35 +143,17 @@ pub struct Player {
     rendered: Rendered,
     metrics: Metrics,
     set_drop: SetDrop,
-    handle: *mut c_void,
-    child: Option<Child>,
-    reader: Option<JoinHandle<()>>,
-    index: Option<usize>,
-    ready: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-    retry_at: Instant,
-    first_playing: Option<Instant>,
-    prepared: Option<Prepared>,
-    next_choice_cache: crate::video_catalog::NextChoiceCache,
-    /// Wanted clip that differs from the open one, and since when.
-    pending: Option<(usize, Instant)>,
-    /// Set once the UI was told to cover the plane for a clip swap.
-    cover_requested: Option<Instant>,
-    /// The open clip played to its end; the next one starts without settling.
-    clip_ended: bool,
-    /// Clip whose last start failed; only it waits for `retry_at`.
-    failed: Option<usize>,
-    /// Viewer is on the Next Video control: keep the next clip's stream ready.
-    eager_next: bool,
+    /// LG's normal pipeline, which orders B-frames. NDL shows decode order.
+    ordered: bool,
 }
-impl Player {
-    pub fn new() -> Result<Self, String> {
+impl Driver {
+    fn load(file: &str, ordered: bool) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let path = exe
             .parent()
             .ok_or("No application directory")?
-            .join("lib/libluma_hwplayer.so");
+            .join("lib")
+            .join(file);
         let c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let lib = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if lib.is_null() {
@@ -230,6 +215,62 @@ impl Player {
             rendered,
             metrics,
             set_drop,
+            ordered,
+        })
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.lib) };
+    }
+}
+/// A start that shows this few frames by `STUCK_AFTER` has frozen.
+const STUCK_FRAMES: i64 = 12;
+const STUCK_AFTER: Duration = Duration::from_secs(5);
+
+pub struct Player {
+    driver: Driver,
+    /// Access units the open session accepted.
+    fed: Arc<AtomicU32>,
+    handle: *mut c_void,
+    child: Option<Child>,
+    reader: Option<JoinHandle<()>>,
+    index: Option<usize>,
+    ready: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    retry_at: Instant,
+    first_playing: Option<Instant>,
+    opened: Option<Instant>,
+    prepared: Option<Prepared>,
+    next_choice_cache: crate::video_catalog::NextChoiceCache,
+    /// Wanted clip that differs from the open one, and since when.
+    pending: Option<(usize, Instant)>,
+    /// Set once the UI was told to cover the plane for a clip swap.
+    cover_requested: Option<Instant>,
+    /// The open clip played to its end; the next one starts without settling.
+    clip_ended: bool,
+    /// Clip whose last start failed; only it waits for `retry_at`.
+    failed: Option<usize>,
+    /// Viewer is on the Next Video control: keep the next clip's stream ready.
+    eager_next: bool,
+}
+impl Player {
+    pub fn new() -> Result<Self, String> {
+        // `video-player` holding "ndl" forces the fallback, for tests on the TV.
+        let forced = std::fs::read_to_string("/media/developer/com.denisefremov.luma/video-player")
+            .is_ok_and(|choice| choice.trim() == "ndl");
+        let driver = if forced {
+            Driver::load(NDL_PLAYER, false)?
+        } else {
+            Driver::load("libluma_smpplayer.so", true).or_else(|error| {
+                eprintln!("Starfish player unavailable, using NDL: {error}");
+                Driver::load(NDL_PLAYER, false)
+            })?
+        };
+        Ok(Self {
+            driver,
+            fed: Arc::new(AtomicU32::new(0)),
             handle: std::ptr::null_mut(),
             child: None,
             reader: None,
@@ -239,6 +280,7 @@ impl Player {
             finished: Arc::new(AtomicBool::new(false)),
             retry_at: Instant::now(),
             first_playing: None,
+            opened: None,
             prepared: None,
             next_choice_cache: crate::video_catalog::NextChoiceCache::default(),
             pending: None,
@@ -271,7 +313,17 @@ impl Player {
         crate::video_catalog::all().len()
     }
     pub fn active(&self) -> bool {
-        !self.handle.is_null() && unsafe { (self.rendered)(self.handle) } > 0
+        !self.handle.is_null() && unsafe { (self.driver.rendered)(self.handle) } > 0
+    }
+    /// The ordering pipeline took plenty of packets but shows next to nothing.
+    fn frozen(&self) -> bool {
+        self.driver.ordered
+            && !self.handle.is_null()
+            && self.fed.load(Ordering::Relaxed) > 90
+            && self
+                .opened
+                .is_some_and(|opened| opened.elapsed() > STUCK_AFTER)
+            && unsafe { (self.driver.rendered)(self.handle) } < STUCK_FRAMES
     }
     pub fn stop(&mut self) {
         self.prepared = None;
@@ -292,7 +344,7 @@ impl Player {
         }
         if !self.handle.is_null() {
             unsafe {
-                (self.close)(self.handle);
+                (self.driver.close)(self.handle);
             }
             if let Some(index) = closing_index {
                 log_transition_event(index, "close_end");
@@ -430,9 +482,13 @@ impl Player {
         let tuning = if codec == "H264" {
             H264Tuning::load()
         } else {
-            H264Tuning::default()
+            H264Tuning {
+                // The ordering pipeline wants a fuller buffer than NDL.
+                lead_ms: if self.driver.ordered { 700 } else { 250 },
+                ..H264Tuning::default()
+            }
         };
-        let handle = unsafe { (self.open)(app.as_ptr(), 1920, 1080, codec_c.as_ptr()) };
+        let handle = unsafe { (self.driver.open)(app.as_ptr(), 1920, 1080, codec_c.as_ptr()) };
         if handle.is_null() {
             if let Some(mut child) = cached {
                 let _ = child.kill();
@@ -442,7 +498,7 @@ impl Player {
         }
         if codec == "H264" {
             if let Some(threshold) = tuning.drop_threshold {
-                let rc = unsafe { (self.set_drop)(handle, threshold) };
+                let rc = unsafe { (self.driver.set_drop)(handle, threshold) };
                 eprintln!("H264 NDL drop threshold={threshold} rc={rc}");
             }
             eprintln!(
@@ -451,6 +507,7 @@ impl Player {
             );
         }
         self.handle = handle;
+        self.opened = Some(Instant::now());
         log_transition_event(index, "load_ok");
         let mut child = match cached {
             Some(child) => child,
@@ -463,8 +520,10 @@ impl Player {
         let stopping = Arc::clone(&self.stopping);
         let finished = Arc::clone(&self.finished);
         let ready = Arc::clone(&self.ready);
-        let feed = self.feed;
-        let metrics = self.metrics;
+        let feed = self.driver.feed;
+        let metrics = self.driver.metrics;
+        self.fed = Arc::new(AtomicU32::new(0));
+        let fed = Arc::clone(&self.fed);
         let metric_source = CString::new(entry.source.clone()).unwrap();
         let metric_codec = codec_c;
         let handle = handle as usize;
@@ -556,6 +615,7 @@ impl Player {
                                 first_feed_emitted = true;
                             }
                             au_count += 1;
+                            fed.fetch_add(1, Ordering::Relaxed);
                             ready.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -668,11 +728,23 @@ impl Player {
         if self.active() && self.first_playing.is_none() {
             self.first_playing = Some(Instant::now());
         }
+        if self.frozen() {
+            log_transition_event(index, "frozen_fallback");
+            self.stop_session();
+            match Driver::load(NDL_PLAYER, false) {
+                Ok(driver) => {
+                    eprintln!("Starfish player froze on this TV; using NDL");
+                    self.driver = driver;
+                }
+                Err(error) => eprintln!("NDL player unavailable: {error}"),
+            }
+            return None;
+        }
         if self.first_playing.is_some() {
             self.maybe_prefetch(index, excluded, shuffle, seed);
         }
         if self.finished.load(Ordering::Relaxed)
-            || (!self.handle.is_null() && unsafe { (self.ended)(self.handle) } != 0)
+            || (!self.handle.is_null() && unsafe { (self.driver.ended)(self.handle) } != 0)
         {
             let completed = self.active();
             let next = completed
@@ -698,7 +770,6 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
-        unsafe { libc::dlclose(self.lib) };
     }
 }
 fn dlerror() -> String {

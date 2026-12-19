@@ -79,3 +79,8 @@ bool smp_player_ended(smp_player *player);
 
 /* Set if the pipeline reported an error; the sample should stop feeding and tear down. */
 bool smp_player_errored(smp_player *player);
+
+/* Frames presented so far, how many of them were older than the one before, and how many
+ * the pipeline dropped. */
+void smp_player_counts(smp_player *player, int64_t *rendered, int64_t *backwards,
+                       int64_t *dropped, bool *load_completed);

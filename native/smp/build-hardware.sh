@@ -6,8 +6,25 @@ SYSROOT="$WEBOS_NDK/arm-webos-linux-gnueabi/sysroot"
 CC="$WEBOS_NDK/bin/arm-webos-linux-gnueabi-gcc"
 OUT="$ROOT/.build/hardware-wallpaper"
 mkdir -p "$OUT"
-# webOS 6 DirectMedia v2. Starfish BufferStream freezes after one displayed
-# video frame on this C1; NDL owns the video plane and advances its clock.
+# Two players with one C interface. The Starfish pipeline (the one LG's own apps
+# use) puts B-frames back into display order. NDL is a low-latency path that shows
+# frames in decode order, so clips with B-frames jump back and forth on it; it stays
+# as the fallback for firmware where Starfish freezes after one frame (seen on a C1).
+SDL_DIR=${WEBOS_SDL_RUNTIME:-"$ROOT/.build/sdl-webos"}
+V="$ROOT/native/smp/vendor"
+OBJ="$OUT/smp-objects"
+mkdir -p "$OBJ"
+for source in "$ROOT/native/smp/luma_hwplayer.c" "$V/json_scan.c" "$V/pacer.c" \
+    "$V/smp_payload.c" "$V/smp_player.c" "$V/strbuf.c"; do
+    "$CC" --sysroot="$SYSROOT" -O2 -fPIC -D__WEBOS__ -I"$SDL_DIR/include/SDL2" -I"$V" \
+        -c "$source" -o "$OBJ/$(basename "$source" .c).o"
+done
+CXX="$WEBOS_NDK/bin/arm-webos-linux-gnueabi-g++"
+"$CXX" --sysroot="$SYSROOT" -O2 -fPIC -std=c++17 -I"$V" -c "$V/smp_api.cpp" -o "$OBJ/smp_api.o"
+"$CXX" --sysroot="$SYSROOT" -shared -Wl,-soname,libluma_smpplayer.so \
+    -o "$OUT/libluma_smpplayer.so" "$OBJ"/*.o \
+    -L"$SYSROOT/usr/lib" -L"$SDL_DIR/lib" -lplayerAPIs -lSDL2 -lpthread -ldl \
+    -Wl,-rpath,\$ORIGIN
 "$CC" --sysroot="$SYSROOT" -O2 -fPIC -D__WEBOS__ \
     -I"$SYSROOT/usr/include/libndl-media" \
     -shared -Wl,-soname,libluma_hwplayer.so \
@@ -18,4 +35,4 @@ export PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfi
 GST_CFLAGS=$(pkg-config --cflags gstreamer-app-1.0)
 GST_LIBS=$(pkg-config --libs gstreamer-app-1.0)
 "$CC" --sysroot="$SYSROOT" -O2 $GST_CFLAGS "$ROOT/native/smp/luma_demux.c" -o "$OUT/luma-demux" $GST_LIBS
-file "$OUT/libluma_hwplayer.so" "$OUT/luma-demux"
+file "$OUT/libluma_hwplayer.so" "$OUT/libluma_smpplayer.so" "$OUT/luma-demux"

@@ -89,6 +89,7 @@ export function normalizeAndVerifyPackage(bytes, manifest) {
     'splash.png',
     'lib/libSDL2-2.0.so.0',
     'lib/libluma_hwplayer.so',
+    'lib/libluma_smpplayer.so',
     'luma-demux',
     'licenses/sdl2.txt',
     'licenses/lucide.txt',
