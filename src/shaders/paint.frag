@@ -30,6 +30,13 @@ float edge_coverage() {
         (1.0 - smoothstep(u_edge_fade.z, u_edge_fade.w, v_logical_y));
 }
 void main() {
+    if (v_params.x < -1.5) {
+        // Baked text and icons: premultiplied, so their edges blend cleanly.
+        vec4 baked = texture2D(u_texture, v_uv);
+        baked.rgb /= max(baked.a, 0.001);
+        gl_FragColor = baked * v_color * vec4(1.0, 1.0, 1.0, edge_coverage());
+        return;
+    }
     if (v_params.x < 0.0) {
         gl_FragColor = texture2D(u_texture, v_uv) * v_color * vec4(1.0, 1.0, 1.0, edge_coverage());
         return;

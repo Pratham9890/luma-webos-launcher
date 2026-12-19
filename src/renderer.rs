@@ -116,6 +116,26 @@ pub const WHITE: Color = [0.96, 0.96, 0.96, 1.];
 const GLYPH_GEOMETRY_BUDGET: usize = 8 * 1024 * 1024;
 const TEXT_GEOMETRY_BUDGET: usize = 32 * 1024 * 1024;
 const TEXTURE_BUDGET: usize = 48 * 1024 * 1024;
+/// Finished text runs and icons, drawn once at the exact pixel size and then
+/// reused as one quad each. Submitting their thousands of triangles every
+/// frame took most of the frame time on the TV.
+const ATLAS_SIZE: [i32; 2] = [2048, 1024];
+/// Side of the solid block at the atlas origin that plain shapes sample, so
+/// shapes, text and icons share one texture and merge into one draw call.
+const ATLAS_WHITE: i32 = 8;
+const WHITE_UV: [f32; 2] = [
+    ATLAS_WHITE as f32 / 2. / ATLAS_SIZE[0] as f32,
+    ATLAS_WHITE as f32 / 2. / ATLAS_SIZE[1] as f32,
+];
+/// Corner radius that marks a quad sampling premultiplied atlas artwork.
+const SPRITE_RADIUS: f32 = -2.;
+/// Margin, in pixels, between the baked artwork and the logical origin: geometry
+/// left of or above the origin would be cut off by the view volume.
+const BAKE_MARGIN: i32 = 64;
+/// New sprites per frame; the rest keep drawing from geometry until their turn.
+const BAKES_PER_FRAME: usize = 24;
+/// Frames between two clean starts of a full atlas.
+const ATLAS_REST: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
@@ -257,9 +277,117 @@ struct TextKey {
 
 struct TextRun {
     mesh: Option<vector::Mesh>,
+    /// Extent of the geometry around the run's origin: left, top, right, bottom.
+    bounds: [f32; 4],
+    sprite: Option<Sprite>,
     missing_glyphs: usize,
     failures: usize,
+    created: u64,
     frame: u64,
+}
+
+/// Artwork in the atlas. Valid only while `epoch` is the atlas's own.
+#[derive(Clone, Copy)]
+struct Sprite {
+    epoch: u32,
+    /// Left, top, right, bottom texture coordinates.
+    uv: [f32; 4],
+    size: [i32; 2],
+    /// Pixels from the snapped origin to the sprite's top left corner.
+    offset: [i32; 2],
+}
+
+/// One icon at one size, with a sprite for each quarter-pixel position.
+struct IconSize {
+    size: [u32; 2],
+    first: u64,
+    last: u64,
+    phases: [Option<Sprite>; 16],
+}
+
+enum BakeSource {
+    Text(TextKey),
+    Vector(String),
+}
+
+struct Bake {
+    source: BakeSource,
+    transform: [f32; 4],
+    slot: [i32; 4],
+}
+
+/// Shelf packer for the sprite texture. Slots are only freed all at once.
+struct Atlas {
+    fbo: GLuint,
+    epoch: u32,
+    scale: f32,
+    /// Top, height and next free column of each shelf.
+    shelves: Vec<[i32; 3]>,
+    full: bool,
+    reset_at: u64,
+}
+impl Atlas {
+    fn new(fbo: GLuint) -> Self {
+        Self {
+            fbo,
+            epoch: 0,
+            scale: 0.,
+            shelves: Vec::new(),
+            full: false,
+            reset_at: 0,
+        }
+    }
+
+    fn reset(&mut self, scale: f32, frame: u64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.scale = scale;
+        self.shelves.clear();
+        self.full = false;
+        self.reset_at = frame;
+    }
+
+    /// Left and bottom of a free `w` by `h` slot.
+    fn allocate(&mut self, w: i32, h: i32) -> Option<[i32; 2]> {
+        let [width, height] = ATLAS_SIZE;
+        if w <= 0 || h <= 0 || w > width || h > height / 2 || w * h > width * height / 8 {
+            return None;
+        }
+        // Rounded shelf heights let similar lines of text share a shelf.
+        let tall = (h + 7) / 8 * 8;
+        if let Some(shelf) = self
+            .shelves
+            .iter_mut()
+            .filter(|shelf| shelf[1] >= h && shelf[1] <= tall * 2 && shelf[2] + w <= width)
+            .min_by_key(|shelf| shelf[1])
+        {
+            let slot = [shelf[2], shelf[0]];
+            shelf[2] += w;
+            return Some(slot);
+        }
+        let bottom = self
+            .shelves
+            .last()
+            .map_or(ATLAS_WHITE, |shelf| shelf[0] + shelf[1]);
+        if bottom + tall > height {
+            self.full = true;
+            return None;
+        }
+        self.shelves.push([bottom, tall, w]);
+        Some([0, bottom])
+    }
+
+    fn sprite(&self, slot: [i32; 2], size: [i32; 2], offset: [i32; 2]) -> Sprite {
+        let [x, y] = slot.map(|v| v as f32);
+        let [w, h] = size.map(|v| v as f32);
+        let [width, height] = ATLAS_SIZE.map(|v| v as f32);
+        Sprite {
+            epoch: self.epoch,
+            // Framebuffer rows run bottom-up: the top of the artwork is the higher one.
+            uv: [x / width, (y + h) / height, (x + w) / width, y / height],
+            size,
+            offset,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -405,6 +533,9 @@ pub struct Renderer {
     stills: StillLoader,
     posters: PosterLoader,
     vectors: HashMap<String, Option<vector::Mesh>>,
+    atlas: Atlas,
+    icons: HashMap<String, Vec<IconSize>>,
+    bakes: Vec<Bake>,
     artwork_variants: HashMap<String, String>,
     vertices: Vec<f32>,
     batches: Vec<Batch>,
@@ -521,7 +652,9 @@ impl Renderer {
             gl::Disable(gl::DEPTH_TEST);
             gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
         }
-        let white = texture(1, 1, &[255; 4]);
+        // Doubles as the sprite atlas; plain shapes sample its solid corner.
+        let white = texture(ATLAS_SIZE[0] as u32, ATLAS_SIZE[1] as u32, &[]);
+        let atlas_fbo = atlas_framebuffer(white.id);
         let uniform = |program: GLuint, name: &CStr| unsafe {
             gl::GetUniformLocation(program, name.as_ptr())
         };
@@ -577,6 +710,9 @@ impl Renderer {
             stills: StillLoader::new(),
             posters: PosterLoader::new(),
             vectors: HashMap::new(),
+            atlas: Atlas::new(atlas_fbo),
+            icons: HashMap::new(),
+            bakes: Vec::new(),
             artwork_variants: HashMap::new(),
             vertices: Vec::with_capacity(65536),
             batches: Vec::new(),
@@ -747,6 +883,11 @@ impl Renderer {
         texture: GLuint,
     ) {
         let colors = ramp.colors();
+        let uv = if texture == self.white.id && radius != SPRITE_RADIUS {
+            [WHITE_UV[0], WHITE_UV[1], WHITE_UV[0], WHITE_UV[1]]
+        } else {
+            uv
+        };
         if rect.w <= 0. || rect.h <= 0. {
             return;
         }
@@ -824,12 +965,10 @@ impl Renderer {
                 && let BatchKind::Paint {
                     texture: previous,
                     count,
-                    crisp: previous_crisp,
                     underlay: previous_underlay,
                     ..
                 } = &mut batch.kind
                 && *previous == texture
-                && *previous_crisp == (border > 0. || texture != self.white.id)
                 && *previous_underlay == underlay
             {
                 *count += added;
@@ -879,8 +1018,8 @@ impl Renderer {
                 self.vertices.extend_from_slice(&[
                     x,
                     y,
-                    0.5,
-                    0.5,
+                    WHITE_UV[0],
+                    WHITE_UV[1],
                     c[0],
                     c[1],
                     c[2],
@@ -1181,6 +1320,13 @@ impl Renderer {
                 }
             }
         }
+        let bounds = vertices.chunks_exact(9).fold(
+            [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            |[left, top, right, bottom], v| {
+                let (x, y) = (v[0] + v[4], v[1] + v[5]);
+                [left.min(x), top.min(y), right.max(x), bottom.max(y)]
+            },
+        );
         let mesh = if vertices.is_empty() {
             None
         } else {
@@ -1197,8 +1343,11 @@ impl Renderer {
             key.clone(),
             TextRun {
                 mesh,
+                bounds,
+                sprite: None,
                 missing_glyphs,
                 failures,
+                created: self.frame,
                 frame: self.frame,
             },
         );
@@ -1206,18 +1355,195 @@ impl Renderer {
     }
 
     fn submit_text(&mut self, key: TextKey, origin: [f32; 2], tint: Color) {
+        let sprites = self.sprites_usable();
         let run = self.text_runs.get_mut(&key).unwrap();
         run.frame = self.frame;
         self.stats.missing_glyphs += run.missing_glyphs;
         self.stats.glyph_failures += run.failures;
-        if let Some(mesh) = &run.mesh {
-            self.stats.text_triangles += mesh.vertices as usize / 3;
-            self.batches.push(Batch {
-                kind: BatchKind::Text { key, origin, tint },
-                clip: self.clip,
-                fade: self.fade,
-                round: self.round,
+        let Some(mesh) = &run.mesh else {
+            return;
+        };
+        self.stats.text_triangles += mesh.vertices as usize / 3;
+        if sprites {
+            let scale = self.atlas.scale;
+            // A run seen for the first time may be a single step of an
+            // animation (a card growing under focus): bake it once it stays.
+            if run.sprite.is_none_or(|s| s.epoch != self.atlas.epoch)
+                && run.created < self.frame
+                && self.bakes.len() < BAKES_PER_FRAME
+            {
+                // Room for glyph snapping and the anti-aliased fringe.
+                let left = (run.bounds[0] * scale).floor() as i32 - 2;
+                let top = (run.bounds[1] * scale).floor() as i32 - 2;
+                let size = [
+                    (run.bounds[2] * scale).ceil() as i32 + 2 - left,
+                    (run.bounds[3] * scale).ceil() as i32 + 2 - top,
+                ];
+                run.sprite = self.atlas.allocate(size[0], size[1]).map(|slot| {
+                    self.bakes.push(Bake {
+                        source: BakeSource::Text(key.clone()),
+                        transform: [
+                            1.,
+                            1.,
+                            (BAKE_MARGIN - left) as f32 / scale,
+                            (BAKE_MARGIN - top) as f32 / scale,
+                        ],
+                        slot: [slot[0], slot[1], size[0], size[1]],
+                    });
+                    self.atlas.sprite(slot, size, [left, top])
+                });
+            }
+            if let Some(sprite) = run.sprite.filter(|s| s.epoch == self.atlas.epoch) {
+                // The same pixel snapping the text shader applies.
+                let at = origin.map(|v| (v * scale + 0.5).floor() as i32);
+                self.sprite(sprite, at, tint);
+                return;
+            }
+        }
+        self.batches.push(Batch {
+            kind: BatchKind::Text { key, origin, tint },
+            clip: self.clip,
+            fade: self.fade,
+            round: self.round,
+        });
+    }
+
+    /// Text built for MSAA has no fringe of its own, so it cannot be baked
+    /// into the single-sample atlas.
+    fn sprites_usable(&self) -> bool {
+        self.atlas.fbo != 0
+            && !self.prof_old
+            && self.stats.multisample_samples <= 1
+            && self.atlas.scale == self.stats.viewport.scale
+    }
+
+    /// One pixel-aligned quad of atlas artwork; `at` is its origin in pixels.
+    fn sprite(&mut self, sprite: Sprite, at: [i32; 2], tint: Color) {
+        let scale = self.atlas.scale;
+        self.quad(
+            Rect::new(
+                (at[0] + sprite.offset[0]) as f32 / scale,
+                (at[1] + sprite.offset[1]) as f32 / scale,
+                sprite.size[0] as f32 / scale,
+                sprite.size[1] as f32 / scale,
+            ),
+            sprite.uv,
+            SPRITE_RADIUS,
+            0.,
+            tint,
+            self.white.id,
+        );
+    }
+
+    /// The baked icon for `rect` and the pixel it starts at, once its size has
+    /// settled. Icons keep their sub-pixel position to a quarter of a pixel.
+    fn icon_sprite(&mut self, path: &str, rect: Rect, unit: [f32; 2]) -> Option<(Sprite, [i32; 2])> {
+        let (frame, scale) = (self.frame, self.atlas.scale);
+        let size = [rect.w.to_bits(), rect.h.to_bits()];
+        if !self.icons.contains_key(path) {
+            self.icons.insert(path.to_owned(), Vec::new());
+        }
+        let sizes = self.icons.get_mut(path)?;
+        let Some(icon) = sizes.iter_mut().find(|icon| icon.size == size) else {
+            sizes.retain(|icon| icon.last + ATLAS_REST > frame);
+            sizes.push(IconSize {
+                size,
+                first: frame,
+                last: frame,
+                phases: [None; 16],
             });
+            return None;
+        };
+        icon.last = frame;
+        if icon.first == frame {
+            return None;
+        }
+        let place = |at: f32| {
+            let quarters = (at * scale * 4.).round() as i32;
+            (quarters.div_euclid(4), quarters.rem_euclid(4))
+        };
+        let ((x, phase_x), (y, phase_y)) = (place(rect.x), place(rect.y));
+        let phase = &mut icon.phases[(phase_y * 4 + phase_x) as usize];
+        if phase.is_none_or(|s| s.epoch != self.atlas.epoch) && self.bakes.len() < BAKES_PER_FRAME {
+            let (inset_x, inset_y) = (phase_x as f32 / 4., phase_y as f32 / 4.);
+            // One clear pixel around the artwork for its fringe.
+            let pixels = [
+                (rect.w * scale + inset_x).ceil() as i32 + 2,
+                (rect.h * scale + inset_y).ceil() as i32 + 2,
+            ];
+            *phase = self.atlas.allocate(pixels[0], pixels[1]).map(|slot| {
+                self.bakes.push(Bake {
+                    source: BakeSource::Vector(path.to_owned()),
+                    transform: [
+                        unit[0],
+                        unit[1],
+                        (BAKE_MARGIN as f32 + 1. + inset_x) / scale,
+                        (BAKE_MARGIN as f32 + 1. + inset_y) / scale,
+                    ],
+                    slot: [slot[0], slot[1], pixels[0], pixels[1]],
+                });
+                self.atlas.sprite(slot, pixels, [-1, -1])
+            });
+        }
+        phase
+            .filter(|s| s.epoch == self.atlas.epoch)
+            .map(|sprite| (sprite, [x, y]))
+    }
+
+    /// Draw this frame's new sprites into the atlas, before the frame itself.
+    fn bake_sprites(&mut self) {
+        let bakes = std::mem::take(&mut self.bakes);
+        if bakes.is_empty() {
+            return;
+        }
+        let viewport = self.stats.viewport;
+        let (sx, sy) = (
+            viewport.width as f32 / 1920.,
+            viewport.height as f32 / 1080.,
+        );
+        let mut target = 0;
+        let mut bound = 0;
+        unsafe {
+            gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut target);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, self.atlas.fbo);
+            if self.vao != 0 {
+                gl::BindVertexArray(self.vao);
+            }
+            gl::UseProgram(self.vector_program);
+            gl::Uniform4f(self.vector_u_edge_fade, 0., 0., 0., 0.);
+            gl::Uniform2f(self.vector_u_pixel_scale, sx, sy);
+            gl::UseProgram(self.text_program);
+            gl::Uniform4f(self.text_u_edge_fade, 0., 0., 0., 0.);
+            gl::Uniform2f(self.text_u_pixel_scale, sx, sy);
+            gl::Uniform1f(self.text_u_fringe, 0.5);
+            gl::Enable(gl::SCISSOR_TEST);
+            gl::ClearColor(0., 0., 0., 0.);
+            for bake in &bakes {
+                let [x, y, w, h] = bake.slot;
+                gl::Scissor(x, y, w, h);
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+                gl::Viewport(
+                    x - BAKE_MARGIN,
+                    y + h + BAKE_MARGIN - viewport.height,
+                    viewport.width,
+                    viewport.height,
+                );
+                let (program, mesh) = match &bake.source {
+                    BakeSource::Text(key) => (
+                        self.text_program,
+                        self.text_runs.get(key).and_then(|run| run.mesh.as_ref()),
+                    ),
+                    BakeSource::Vector(path) => (
+                        self.vector_program,
+                        self.vectors.get(path).and_then(Option::as_ref),
+                    ),
+                };
+                if let Some(mesh) = mesh {
+                    self.draw_mesh(program, mesh, bake.transform, [1.; 4], &mut bound);
+                }
+            }
+            gl::Disable(gl::SCISSOR_TEST);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, target as u32);
         }
     }
 
@@ -1619,6 +1945,13 @@ impl Renderer {
             return;
         }
         self.stats.vector_triangles += mesh.vertices as usize / 3;
+        let unit = [rect.w / mesh.width, rect.h / mesh.height];
+        if self.sprites_usable()
+            && let Some((sprite, at)) = self.icon_sprite(path, rect, unit)
+        {
+            self.sprite(sprite, at, tint);
+            return;
+        }
         self.batches.push(Batch {
             kind: BatchKind::Vector {
                 path: path.into(),
@@ -1862,6 +2195,13 @@ impl Renderer {
             self.stats.font_antialiasing = "multisample vector coverage";
         }
         self.frame += 1;
+        let scale = self.stats.viewport.scale;
+        if self.atlas.scale != scale
+            || (self.atlas.full && self.frame > self.atlas.reset_at + ATLAS_REST)
+        {
+            self.atlas.reset(scale, self.frame);
+            self.bakes.clear();
+        }
         self.upload_stills(None);
         self.vertices.clear();
         self.batches.clear();
@@ -2098,6 +2438,7 @@ impl Renderer {
             }
         }
         self.stats.build_ms = started.elapsed().as_secs_f64() * 1000.;
+        self.bake_sprites();
         let Viewport {
             x: vx,
             y: vy,
@@ -2895,6 +3236,9 @@ impl Drop for Renderer {
             if self.effects_texture != 0 {
                 gl::DeleteTextures(1, &self.effects_texture);
             }
+            if self.atlas.fbo != 0 {
+                gl::DeleteFramebuffers(1, &self.atlas.fbo);
+            }
             gl::DeleteBuffers(1, &self.buffer);
             gl::DeleteProgram(self.program);
             gl::DeleteProgram(self.vector_program);
@@ -2921,6 +3265,51 @@ fn frost_pixels(image: &image::DynamicImage) -> image::RgbaImage {
         }
     }
     blurred
+}
+
+/// Clear the atlas, fill its solid corner and return a framebuffer for baking
+/// into it; 0 (sprites off) when the driver cannot render to it.
+fn atlas_framebuffer(texture: GLuint) -> GLuint {
+    let mut framebuffer = 0;
+    unsafe {
+        let mut target = 0;
+        gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut target);
+        gl::GenFramebuffers(1, &mut framebuffer);
+        gl::BindFramebuffer(gl::FRAMEBUFFER, framebuffer);
+        gl::FramebufferTexture2D(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::TEXTURE_2D,
+            texture,
+            0,
+        );
+        let complete = gl::CheckFramebufferStatus(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE;
+        if complete {
+            gl::Disable(gl::SCISSOR_TEST);
+            gl::ClearColor(0., 0., 0., 0.);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+        }
+        gl::BindFramebuffer(gl::FRAMEBUFFER, target as u32);
+        if !complete {
+            gl::DeleteFramebuffers(1, &framebuffer);
+            framebuffer = 0;
+            eprintln!("Luma sprite atlas unavailable: drawing text and icons from geometry");
+        }
+        let white = [255u8; (ATLAS_WHITE * ATLAS_WHITE * 4) as usize];
+        gl::BindTexture(gl::TEXTURE_2D, texture);
+        gl::TexSubImage2D(
+            gl::TEXTURE_2D,
+            0,
+            0,
+            0,
+            ATLAS_WHITE,
+            ATLAS_WHITE,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            white.as_ptr().cast(),
+        );
+    }
+    framebuffer
 }
 
 fn texture(width: u32, height: u32, pixels: &[u8]) -> Texture {
@@ -3032,4 +3421,35 @@ pub(crate) fn open_image(path: impl AsRef<Path>) -> image::ImageResult<image::Dy
     image::ImageReader::open(path)?
         .with_guessed_format()?
         .decode()
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::{ATLAS_SIZE, ATLAS_WHITE, Atlas};
+
+    #[test]
+    fn slots_never_overlap_and_a_full_atlas_starts_over() {
+        let mut atlas = Atlas::new(0);
+        let mut slots: Vec<[i32; 4]> = vec![[0, 0, ATLAS_WHITE, ATLAS_WHITE]];
+        for index in 0..4000 {
+            let (w, h) = (20 + index * 37 % 300, 10 + index * 13 % 90);
+            let Some([x, y]) = atlas.allocate(w, h) else {
+                break;
+            };
+            assert!(x >= 0 && y >= 0 && x + w <= ATLAS_SIZE[0] && y + h <= ATLAS_SIZE[1]);
+            assert!(
+                slots
+                    .iter()
+                    .all(|s| x >= s[0] + s[2] || s[0] >= x + w || y >= s[1] + s[3] || s[1] >= y + h)
+            );
+            slots.push([x, y, w, h]);
+        }
+        assert!(atlas.full && slots.len() > 50);
+        let epoch = atlas.epoch;
+        atlas.reset(1., 10);
+        assert!(!atlas.full && atlas.epoch != epoch);
+        assert_eq!(atlas.allocate(30, 30), Some([0, ATLAS_WHITE]));
+        assert_eq!(atlas.allocate(ATLAS_SIZE[0] + 1, 10), None);
+        assert!(!atlas.full, "oversized artwork does not count as full");
+    }
 }
