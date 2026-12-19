@@ -3460,3 +3460,132 @@ fn unsupported_saved_media_source_is_ignored_without_losing_other_settings() {
     assert_eq!(prefs.stacks[0].collection, "recent");
     assert!(prefs.luma_player);
 }
+
+#[test]
+fn home_grid_follows_the_all_apps_preference() {
+    let mut state = ready();
+    assert!(!state.preferences.home_all_apps);
+    assert!(!state.home_grid());
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    assert!(state.home_grid());
+    assert_eq!(state.home_scroll_max(), 0.);
+    state.page = Page::Apps;
+    assert!(!state.home_grid());
+    state.page = Page::Home;
+    state.preferences.home_all_apps = false;
+    assert!(!state.home_grid());
+}
+
+#[test]
+fn home_all_apps_lists_every_visible_app_like_the_apps_page() {
+    let mut state = ready();
+    state.preferences.hidden = vec!["plex".into()];
+    state.preferences.favorites = Some(vec!["youtube.leanback.v4".into(), "netflix".into()]);
+    state.page = Page::Apps;
+    state.filter = 0;
+    state.query.clear();
+    let apps_page: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    let home: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    assert_eq!(home, apps_page);
+    assert_eq!(home.len(), state.inventory.apps.len() - 1);
+    assert_eq!(&home[..2], &["youtube.leanback.v4", "netflix"]);
+    let ordered = {
+        let mut tail = home[2..].to_vec();
+        tail.sort_by_key(|id| {
+            state
+                .inventory
+                .apps
+                .iter()
+                .find(|app| &app.id == id)
+                .map_or_else(String::new, |app| app.title.to_lowercase())
+        });
+        tail
+    };
+    assert_eq!(
+        &home[2..],
+        &ordered[..],
+        "the tail is every other visible app by lowercase title"
+    );
+
+    state.preferences.home_all_apps = false;
+    let favorites: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    assert_eq!(favorites, vec!["youtube.leanback.v4", "netflix"]);
+}
+
+#[test]
+fn home_grid_focus_moves_in_six_column_rows() {
+    let mut state = ready();
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    let ids: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    let columns = crate::state::APPS_COLUMNS;
+    assert!(
+        ids.len() > columns * 2,
+        "the demo inventory needs several rows"
+    );
+
+    state.focus(Target::App(ids[0].clone()), &controls(&state));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[columns].clone()));
+    state.direction(Direction::Up, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[0].clone()));
+    state.direction(Direction::Up, &controls(&state));
+    assert_eq!(state.focus, Target::Nav(0));
+
+    state.focus(Target::App(ids[0].clone()), &controls(&state));
+    state.direction(Direction::Left, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[ids.len() - 1].clone()));
+    state.direction(Direction::Right, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[0].clone()));
+    state.direction(Direction::Right, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[1].clone()));
+
+    let last = ids.len() - 1;
+    state.focus(Target::App(ids[last].clone()), &controls(&state));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(
+        state.focus,
+        Target::App(ids[last].clone()),
+        "the last row is a floor"
+    );
+    state.direction(Direction::Up, &controls(&state));
+    assert_eq!(state.focus, Target::App(ids[last - columns].clone()));
+}
+
+#[test]
+fn home_grid_scene_has_a_control_for_every_app_and_no_home_widgets() {
+    let mut state = ready();
+    state.preferences.home_all_apps = true;
+    state.page = Page::Home;
+    let apps = controls(&state);
+    let ids: Vec<String> = state.apps().iter().map(|app| app.id.clone()).collect();
+    for id in &ids {
+        assert!(
+            apps.iter()
+                .any(|control| control.target == Target::App(id.clone())),
+            "missing control for {id}"
+        );
+    }
+    assert!(!apps.iter().any(|control| matches!(
+        control.target,
+        Target::VideoTitle | Target::Widget(_) | Target::WidgetTile(..) | Target::StackCard(..)
+    )));
+}
+
+#[test]
+fn all_apps_home_defaults_off_and_older_preferences_load_it_off() {
+    assert!(!Preferences::default().home_all_apps);
+    let mut preferences: Preferences = serde_json::from_value(json!({
+        "background": "forest",
+        "luma_player": true
+    }))
+    .unwrap();
+    preferences.sanitize();
+    assert!(!preferences.home_all_apps);
+    assert!(preferences.luma_player);
+    assert_eq!(preferences.background, "forest");
+    assert!(!State::new(preferences).home_grid());
+}

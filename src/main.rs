@@ -3430,7 +3430,7 @@ fn run() -> Result<(), String> {
                                 Some(Target::MovieSimilar(_))
                             )
                             .then_some(Lane::Similar)
-                        } else if state.page == state::Page::Home {
+                        } else if state.page == state::Page::Home && !state.home_grid() {
                             match hit(&scene.controls, &window, x, y, &state) {
                                 Some(Target::App(_)) => Some(Lane::Favorites),
                                 Some(Target::StackCard(row, _)) => Some(Lane::Stack(row)),
@@ -3624,7 +3624,7 @@ fn run() -> Result<(), String> {
                     if let Some(row) = over_stack.filter(|_| x != 0) {
                         state.scroll_stack_row(row, x as f32);
                         press = None;
-                    } else if state.page == state::Page::Home && x != 0 {
+                    } else if state.page == state::Page::Home && !state.home_grid() && x != 0 {
                         state.scroll_favorites(x as f32 * state::HOME_TILE_PITCH);
                         press = None;
                     } else {
@@ -3767,6 +3767,7 @@ fn run() -> Result<(), String> {
         let ambient_settled = state.ambient_on() && !state.ambient_animating();
         let sky_running = visible
             && state.page == state::Page::Home
+            && !state.home_grid()
             && state.preferences.show_weather
             && !state.preferences.reduced_motion
             && !ambient_settled;
@@ -4190,6 +4191,7 @@ fn edge_lane(
 ) -> Option<(Lane, f32)> {
     const ZONE: f32 = 140.;
     if state.page != state::Page::Home
+        || state.home_grid()
         || !state.pointer
         || state.overlay.is_some()
         || state.moving.is_some()

@@ -44,6 +44,7 @@ mod widgets_view;
 const MAIN_TOP: f32 = 108.8;
 const FACE_HEIGHT: f32 = 154.4;
 const GRID_PITCH: f32 = 296.4;
+const GRID_ROW_GAP: f32 = 38.4;
 
 pub struct Assets {
     pub root: PathBuf,
@@ -708,7 +709,7 @@ pub fn scene_with_pill(
     });
     // Home: a black floor under the rows so cards read over any wallpaper.
     // It fades out at the weather widget and lies behind the cards, never over them.
-    if state.page == Page::Home {
+    if state.page == Page::Home && !state.home_grid() {
         let clear = state.ambient_away(0.);
         out.draw.push(Draw::RoundedGradient(
             Rect::new(0., 300., 1920., 780.),
@@ -741,7 +742,7 @@ pub fn scene_with_pill(
                 MAIN_TOP
             },
     ))));
-    if state.page == Page::Home {
+    if state.page == Page::Home && !state.home_grid() {
         // Scrolled Home content dissolves before it reaches the clock and date;
         // the bottom stays open, posters run to the screen edge unmasked.
         out.draw
@@ -752,12 +753,13 @@ pub fn scene_with_pill(
         out.draw
             .push(Draw::EdgeFade(Some([150., SMART_REVEAL_TOP, 2000., 2001.])));
     }
-    if state.page == Page::Apps {
+    if state.page == Page::Apps || state.home_grid() {
         // Scrolled tiles dissolve under the header only; the bottom stays open.
         out.draw
             .push(Draw::EdgeFade(Some([MAIN_TOP, 152.8, 2000., 2001.])));
     }
     match state.page {
+        Page::Home if state.home_grid() => home_grid(&mut out, state, assets),
         Page::Home => home(&mut out, state, assets, now),
         Page::Apps => library(&mut out, state, assets),
         Page::SmartHome => smart_home_view(&mut out, state, assets),
@@ -1336,7 +1338,7 @@ fn tile(
     );
     // The Apps grid repaints dozens of cards each frame of a focus sheen:
     // resting cards there skip their blurred shadow to keep the sheen smooth.
-    if state.page != Page::Apps || level > 0. {
+    if !(state.page == Page::Apps || state.home_grid()) || level > 0. {
         out.shadow(
             rect,
             TILE_RADIUS,
@@ -2214,6 +2216,115 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
     }
 }
 
+/// Home as a plain grid of every app, favorites first.
+fn home_grid(out: &mut Scene, state: &State, assets: &Assets) {
+    let language = state.preferences.language;
+    let start = out.draw.len();
+    let top = crate::state::HOME_GRID_TOP;
+    let scroll = state.scroll + state.bounce_at(crate::state::BounceAxis::Page);
+    let apps = state.apps();
+    if state.loading && state.inventory.apps.is_empty() {
+        for index in 0..4 * APPS_COLUMNS {
+            let (row, column) = (index / APPS_COLUMNS, index % APPS_COLUMNS);
+            out.shape(
+                Rect::new(
+                    84. + column as f32 * GRID_PITCH,
+                    top + row as f32 * (FACE_HEIGHT + GRID_ROW_GAP),
+                    270.,
+                    FACE_HEIGHT,
+                ),
+                19.2,
+                c(0xffffff, 0.06),
+            );
+        }
+    } else if apps.is_empty() {
+        let error = state.error.is_some() && state.inventory.apps.is_empty();
+        empty(
+            out,
+            state,
+            assets,
+            EmptyState {
+                rect: Rect::new(84., 259.2, 1752., 304.),
+                icon: "grid",
+                title: if error {
+                    language.t("aLittleHelp")
+                } else {
+                    language.t("roomForNew")
+                },
+                hint: if error {
+                    language.t("appsRetryHint")
+                } else {
+                    language.t("noCategoryApps")
+                },
+                action: (!error).then_some(Target::Browse),
+            },
+        );
+    }
+    app_grid(
+        out,
+        state,
+        assets,
+        &apps,
+        top - scroll,
+        state.preferences.show_home_names,
+        &[],
+    );
+    // The screensaver sends the rows away downwards, left to right.
+    ambient_move(&mut out.draw[start..], state, 0., 900., |r| {
+        3. * (r.x / 1920.).clamp(0., 1.)
+    });
+}
+
+/// Rows of app tiles from `top` (scroll included); `pinned` apps carry a heart.
+fn app_grid(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    apps: &[&App],
+    top: f32,
+    names: bool,
+    pinned: &[String],
+) {
+    let mut y = top;
+    // Entrance wave: each visible card gets its own beat along the diagonal
+    // (row + column), so the grid fills card by card instead of the first
+    // eight cards and then everything else in one block.
+    let mut visible_row = 0;
+    for row in apps.chunks(APPS_COLUMNS) {
+        let row_height = FACE_HEIGHT
+            + if names {
+                18.4 + row
+                    .iter()
+                    .map(|app| caption_height(state, assets, app, 270.))
+                    .fold(49.28, f32::max)
+            } else {
+                0.
+            };
+        let mut row_visible = false;
+        for (column, app) in row.iter().enumerate() {
+            let rect = Rect::new(84. + column as f32 * GRID_PITCH, y, 270., FACE_HEIGHT);
+            let visible = rect.y + rect.h >= MAIN_TOP && rect.y <= state.main_bottom();
+            row_visible |= visible;
+            tile(
+                out,
+                state,
+                assets,
+                app,
+                rect,
+                TileOptions {
+                    names,
+                    pinned: pinned.contains(&app.id),
+                },
+                visible_row + column,
+            );
+        }
+        if row_visible {
+            visible_row += 1;
+        }
+        y += row_height + GRID_ROW_GAP;
+    }
+}
+
 /// Favorites section title top and its row (title 38 + 20 gap).
 pub(crate) const FAVORITES_TOP: f32 = 548.;
 pub(crate) const FAVORITES_ROW: f32 = FAVORITES_TOP + SECTION_TITLE_H + SECTION_TITLE_GAP;
@@ -2446,45 +2557,8 @@ fn library(out: &mut Scene, state: &State, assets: &Assets) {
             },
         );
     }
-    let mut y = 290.;
     let names = state.preferences.show_app_names;
-    // Entrance wave: each visible card gets its own beat along the diagonal
-    // (row + column), so the grid fills card by card instead of the first
-    // eight cards and then everything else in one block.
-    let mut visible_row = 0;
-    for row in apps.chunks(APPS_COLUMNS) {
-        let row_height = FACE_HEIGHT
-            + if names {
-                18.4 + row
-                    .iter()
-                    .map(|app| caption_height(state, assets, app, 270.))
-                    .fold(49.28, f32::max)
-            } else {
-                0.
-            };
-        let mut row_visible = false;
-        for (column, app) in row.iter().enumerate() {
-            let rect = Rect::new(84. + column as f32 * GRID_PITCH, y - s, 270., FACE_HEIGHT);
-            let visible = rect.y + rect.h >= MAIN_TOP && rect.y <= state.main_bottom();
-            row_visible |= visible;
-            tile(
-                out,
-                state,
-                assets,
-                app,
-                rect,
-                TileOptions {
-                    names,
-                    pinned: favorites.contains(&app.id),
-                },
-                visible_row + column,
-            );
-        }
-        if row_visible {
-            visible_row += 1;
-        }
-        y += row_height + 38.4;
-    }
+    app_grid(out, state, assets, &apps, 290. - s, names, &favorites);
 }
 
 struct Row<'a> {

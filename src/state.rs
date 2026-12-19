@@ -51,6 +51,8 @@ pub const HOME_VIEWPORT_LEFT: f32 = 0.;
 pub const HOME_VIEWPORT_RIGHT: f32 = 1920.;
 pub const HOME_TILE_WIDTH: f32 = 270.;
 pub const HOME_TILE_PITCH: f32 = 296.4;
+/// First row of the all-apps Home grid: the line of the Apps page's tabs.
+pub const HOME_GRID_TOP: f32 = 184.;
 /// Home rows revealed from above keep their card top here (title above it).
 pub const HOME_REVEAL_TOP: f32 = 272.;
 const HOME_BOTTOM: f32 = 1080.;
@@ -103,6 +105,7 @@ pub enum Target {
     UiSounds,
     Screensaver,
     Msaa,
+    HomeAllApps,
     UiResolutionOpen,
     UiResolutionPick(usize),
     HeadingFontPick(usize),
@@ -1455,9 +1458,14 @@ impl State {
         self.dirty = true;
     }
 
+    /// Home is the grid of every app (Settings › Appearance › Show all apps on Home).
+    pub fn home_grid(&self) -> bool {
+        self.page == Page::Home && self.preferences.home_all_apps
+    }
+
     pub fn apps(&self) -> Vec<&App> {
         let ids = self.preferences.favorites(&self.inventory.apps);
-        if self.page == Page::Home {
+        if self.page == Page::Home && !self.home_grid() {
             return ids
                 .iter()
                 .filter(|id| !self.preferences.hidden.contains(id))
@@ -1491,6 +1499,10 @@ impl State {
     }
 
     pub fn home_scroll_max(&self) -> f32 {
+        if self.preferences.home_all_apps {
+            // The grid wraps into rows; nothing moves sideways.
+            return 0.;
+        }
         let count = self
             .preferences
             .favorites(&self.inventory.apps)
@@ -1891,6 +1903,8 @@ impl State {
                     164.8
                 } else if self.page == Page::SmartHome {
                     SMART_REVEAL_TOP
+                } else if self.home_grid() {
+                    HOME_GRID_TOP
                 } else if self.page == Page::Home {
                     // A row scrolled back in stops with its title below the
                     // clock and clear of the top fade.
@@ -1951,7 +1965,7 @@ impl State {
                 // Leaving a stack row slides it back to its first card.
                 self.glide_stack_row_home();
             }
-            if matches!(self.focus, Target::App(_) | Target::VideoTitle) {
+            if matches!(self.focus, Target::App(_) | Target::VideoTitle) && !self.home_grid() {
                 // Back in Favorites (or above), Home returns to its resting layout.
                 self.scroll_goal = 0.;
             }
@@ -2488,6 +2502,20 @@ impl State {
                 let apps = self.apps();
                 if let Some(index) = apps.iter().position(|app| &app.id == id) {
                     match direction {
+                        Direction::Up if self.home_grid() => {
+                            let next = match index.checked_sub(APPS_COLUMNS) {
+                                Some(above) => Target::App(apps[above].id.clone()),
+                                None => Target::Nav(0),
+                            };
+                            self.focus(next, controls);
+                        }
+                        Direction::Down if self.home_grid() => {
+                            if (index / APPS_COLUMNS + 1) * APPS_COLUMNS < apps.len() {
+                                let below = (index + APPS_COLUMNS).min(apps.len() - 1);
+                                let id = apps[below].id.clone();
+                                self.focus(Target::App(id), controls);
+                            }
+                        }
                         Direction::Left | Direction::Right => {
                             let next = if matches!(direction, Direction::Left) {
                                 (index + apps.len() - 1) % apps.len()
@@ -2817,6 +2845,9 @@ impl State {
                         self.dirty = true;
                         return vec![Effect::Save];
                     }
+                    Target::HomeAllApps if matches!(direction, Direction::Right) => {
+                        return self.activate();
+                    }
                     Target::UiResolutionOpen if matches!(direction, Direction::Right) => {
                         return self.activate();
                     }
@@ -2838,6 +2869,7 @@ impl State {
                         | Target::UiSounds
                         | Target::Screensaver
                         | Target::Msaa
+                        | Target::HomeAllApps
                         | Target::UiResolutionOpen
                 ) && self.section == APPEARANCE_SECTION
                     && self.settings_level == SettingsLevel::Section
@@ -2860,6 +2892,8 @@ impl State {
                         (Target::Screensaver, Direction::Up) => Target::UiSounds,
                         (Target::Screensaver, Direction::Down) => Target::Msaa,
                         (Target::Msaa, Direction::Up) => Target::Screensaver,
+                        (Target::Msaa, Direction::Down) => Target::HomeAllApps,
+                        (Target::HomeAllApps, Direction::Up) => Target::Msaa,
                         (Target::UiResolutionOpen, Direction::Up) => Target::AccentOption(2),
                         (Target::UiResolutionOpen, Direction::Down) => Target::HeadingFontOpen,
                         (_, Direction::Left) => Target::SettingsBack,
@@ -3247,7 +3281,7 @@ impl State {
             self.dirty = true;
             return vec![Effect::Save];
         }
-        if self.page == Page::Home && self.overlay.is_none() {
+        if self.page == Page::Home && !self.home_grid() && self.overlay.is_none() {
             if let Target::App(id) = &self.focus {
                 self.moving = Some(id.clone());
                 self.notice = None;
@@ -4119,6 +4153,11 @@ impl State {
             }
             Target::Msaa => {
                 self.preferences.msaa = self.preferences.msaa.next();
+                self.dirty = true;
+                return vec![Effect::Save];
+            }
+            Target::HomeAllApps => {
+                self.preferences.home_all_apps = !self.preferences.home_all_apps;
                 self.dirty = true;
                 return vec![Effect::Save];
             }
@@ -5153,6 +5192,10 @@ impl State {
         if self.ambient_on() {
             self.ambient = Some((false, Instant::now()));
             self.dirty = true;
+            // Flipping clips focused the caption, which the grid does not show.
+            if self.home_grid() && self.focus == Target::VideoTitle {
+                self.focus = self.first_content();
+            }
         }
     }
 }

@@ -1,9 +1,8 @@
 // Lightweight online demux. The original H.264 bitstream is passed through,
 // without decoding, scaling, re-encoding, or storing any video file.
-// Stdout protocol: "LVID" magic once; then little-endian length u32,
-// LVID (HEVC, unchanged): length u32, decode/display clock ns u64, payload.
- // LVI2 (H.264): length u32, decode scheduling ns u64, actual display PTS
- // ns u64, payload. This fixes B-frame ordering without changing Amazon.
+// Stdout protocol: "LVI2" magic once; then, little-endian, for every access
+// unit: length u32, decode scheduling ns u64, display PTS ns u64, payload.
+// Both H.264 and HEVC clips hold B-frames, so decode order is not display order.
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <stdint.h>
@@ -17,17 +16,12 @@ static void sigterm(int sig){(void)sig;ending=1;}
 static int write_bytes(const void *ptr,size_t count){
     return fwrite(ptr,1,count,stdout)==count;
 }
-static int write_header(uint32_t length,uint64_t pts,uint64_t presentation,bool separate_pts){
-    unsigned char h[12];
+static int write_header(uint32_t length,uint64_t decode,uint64_t presentation){
+    unsigned char h[20];
     for(int i=0;i<4;i++)h[i]=(unsigned char)(length>>(i*8));
-    for(int i=0;i<8;i++)h[i+4]=(unsigned char)(pts>>(i*8));
-    if(!write_bytes(h,sizeof(h)))return 0;
-    if(separate_pts){
-        unsigned char extra[8];
-        for(int i=0;i<8;i++)extra[i]=(unsigned char)(presentation>>(i*8));
-        return write_bytes(extra,sizeof(extra));
-    }
-    return 1;
+    for(int i=0;i<8;i++)h[i+4]=(unsigned char)(decode>>(i*8));
+    for(int i=0;i<8;i++)h[i+12]=(unsigned char)(presentation>>(i*8));
+    return write_bytes(h,sizeof(h));
 }
 int main(int argc,char **argv){
     if(argc!=3 || (strcmp(argv[1],"h264") && strcmp(argv[1],"h265")) || strncmp(argv[2],"https://",8)!=0 || strlen(argv[2])>2048){
@@ -54,10 +48,9 @@ int main(int argc,char **argv){
     GstBus *bus=gst_element_get_bus(pipe);
     gst_element_set_state(pipe,GST_STATE_PLAYING);
     int started=0;
-    uint64_t decode_clock=0,frame=0;
-    bool separate_pts=strcmp(argv[1],"h264")==0;
+    uint64_t decode_clock=0,last_decode=0,frame=0;
+    const bool hevc=strcmp(argv[1],"h265")==0;
     GstClockTime timeline_origin=GST_CLOCK_TIME_NONE;
-    uint64_t last_presentation=0,first_frame_ns=0;
     while(!ending){
         GstSample *sample=gst_app_sink_try_pull_sample(GST_APP_SINK(sink),GST_SECOND/2);
         if(!sample){
@@ -79,7 +72,7 @@ int main(int argc,char **argv){
         if(gst_buffer_map(buf,&data,GST_MAP_READ)){
             if(data.size>0 && data.size<2*1024*1024){
                 if(!started){
-                    if(!write_bytes(separate_pts?"LVI2":"LVID",4))ending=1;
+                    if(!write_bytes("LVI2",4))ending=1;
                     started=1;
                 }
                 // BUFFERSTREAM consumes access units in decode order. MP4 PTS
@@ -91,42 +84,40 @@ int main(int argc,char **argv){
                     ? GST_BUFFER_DURATION(buf) : GST_SECOND/30;
                 if(duration<10*GST_MSECOND || duration>100*GST_MSECOND)
                     duration=GST_SECOND/30;
-                if(separate_pts && getenv("LUMA_H264_FIXED_30"))
+                if(!hevc && getenv("LUMA_H264_FIXED_30"))
                     duration=GST_SECOND/30;
                 decode_clock += duration;
-                uint64_t presentation=pts;
-                if(separate_pts){
-                    // GStreamer h264parse produces decode-ordered access units.
-                    // PTS is intentionally *non-monotonic* for B-frames. NDL
-                    // must see the true PTS; throttling the pipe uses DTS.
-                    const GstClockTime dts=GST_BUFFER_DTS_IS_VALID(buf)?
-                        GST_BUFFER_DTS(buf):GST_CLOCK_TIME_NONE;
-                    const GstClockTime real_pts=GST_BUFFER_PTS_IS_VALID(buf)?
-                        GST_BUFFER_PTS(buf):GST_CLOCK_TIME_NONE;
-                    if(timeline_origin==GST_CLOCK_TIME_NONE){
-                        timeline_origin=dts!=GST_CLOCK_TIME_NONE?dts:
-                            (real_pts!=GST_CLOCK_TIME_NONE?real_pts:0);
-                    }
-                    if(real_pts!=GST_CLOCK_TIME_NONE && real_pts>=timeline_origin)
-                        presentation=real_pts-timeline_origin;
-                    else if(real_pts!=GST_CLOCK_TIME_NONE){
-                        // Clip-start reorder can produce negative display times;
-                        // clamp only such leading preroll, not the normal B-frames.
-                        presentation=0;
-                    } else {
-                        presentation=pts;
-                    }
-                    if(frame<9 || frame%300==0){
-                        fprintf(stderr,"H264 AU %llu decode=%.2fms display=%.2fms dts=%llu pts=%llu\n",
-                            (unsigned long long)frame,(double)pts/1e6,
-                            (double)presentation/1e6,
-                            (unsigned long long)dts,(unsigned long long)real_pts);
-                    }
-                }else if(frame==0){
-                    fprintf(stderr,"HEVC legacy pacing unchanged, AU=%.2fms\n",
-                        (double)duration/1e6);
+                // Parsers hand over decode-ordered access units. PTS is
+                // intentionally *non-monotonic* for B-frames. NDL must see the
+                // true PTS: a synthetic rising clock makes it show frames out of
+                // order, which looks like the clip jumping back and forth.
+                const GstClockTime dts=GST_BUFFER_DTS_IS_VALID(buf)?
+                    GST_BUFFER_DTS(buf):GST_CLOCK_TIME_NONE;
+                const GstClockTime real_pts=GST_BUFFER_PTS_IS_VALID(buf)?
+                    GST_BUFFER_PTS(buf):GST_CLOCK_TIME_NONE;
+                if(timeline_origin==GST_CLOCK_TIME_NONE){
+                    timeline_origin=dts!=GST_CLOCK_TIME_NONE?dts:
+                        (real_pts!=GST_CLOCK_TIME_NONE?real_pts:0);
                 }
-                if(!write_header((uint32_t)data.size,pts,presentation,separate_pts)
+                // HEVC feeds on the container's own decode clock, so feeding
+                // and display cannot drift apart over a long clip.
+                if(hevc && dts!=GST_CLOCK_TIME_NONE && dts>=timeline_origin
+                    && dts-timeline_origin>=last_decode)
+                    pts=dts-timeline_origin;
+                last_decode=pts;
+                uint64_t presentation=pts;
+                if(real_pts!=GST_CLOCK_TIME_NONE)
+                    // Clip-start reorder can produce negative display times;
+                    // clamp only such leading preroll, not the normal B-frames.
+                    presentation=real_pts>=timeline_origin?real_pts-timeline_origin:0;
+                if(frame<9 || frame%300==0){
+                    fprintf(stderr,"%s AU %llu decode=%.2fms display=%.2fms dts=%llu pts=%llu\n",
+                        hevc?"HEVC":"H264",
+                        (unsigned long long)frame,(double)pts/1e6,
+                        (double)presentation/1e6,
+                        (unsigned long long)dts,(unsigned long long)real_pts);
+                }
+                if(!write_header((uint32_t)data.size,pts,presentation)
                     || !write_bytes(data.data,data.size)){
                     ending=1;
                 }

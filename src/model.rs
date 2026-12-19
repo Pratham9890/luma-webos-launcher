@@ -292,6 +292,8 @@ pub struct Preferences {
     pub video_shuffle_seed: u64,
     pub show_home_names: bool,
     pub show_app_names: bool,
+    /// Home shows every app in a grid instead of greeting, widgets and one Favorites row.
+    pub home_all_apps: bool,
     pub hour_24: bool,
     pub reduced_motion: bool,
     pub show_seconds: bool,
@@ -362,6 +364,7 @@ impl Default for Preferences {
             video_shuffle_seed: 0,
             show_home_names: false,
             show_app_names: true,
+            home_all_apps: false,
             hour_24: false,
             reduced_motion: false,
             show_seconds: false,

@@ -515,10 +515,9 @@ impl Player {
                     }
                     // Source PTS is normalized by the demuxer. Pace compressed
                     // packets by their natural timestamps, never force 15 fps.
-                    // Only H.264 changes: pace by monotonically increasing
-                    // decode time, pass the original presentation time to NDL.
+                    // Pace by the rising decode time and pass the original
+                    // presentation time to NDL, for H.264 and HEVC alike.
                     // Keep ~250 ms queued to absorb network/thread jitter.
-                    // HEVC/Amazon stays bit-for-bit on its proven schedule.
                     let schedule_ns = crate::video_catalog::video_feed_schedule_ns(
                         decode_ns,
                         has_separate_pts,
