@@ -224,8 +224,10 @@ impl Drop for Driver {
         unsafe { libc::dlclose(self.lib) };
     }
 }
-/// A start that shows this few frames by `STUCK_AFTER` has frozen.
-const STUCK_FRAMES: i64 = 12;
+/// A start that reports this few frames by `STUCK_AFTER` has frozen. Firmware
+/// such as webOS 5 reports only about five a second, not every frame, so this
+/// only catches players that stop after the first picture.
+const STUCK_FRAMES: i64 = 3;
 const STUCK_AFTER: Duration = Duration::from_secs(5);
 
 pub struct Player {
