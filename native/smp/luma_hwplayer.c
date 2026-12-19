@@ -35,6 +35,8 @@ static void geometry(LumaHW *ctx) {
 }
 static bool prepare_load(void *opaque,smp_load_params *params) {
     LumaHW *ctx=opaque;params->window_id=ctx->window;
+    // Placed before Load, so the pipeline never starts on an unplaced window.
+    geometry(ctx);
     return ctx->window[0]!=0;
 }
 static void post_load(void *opaque,const smp_load_params *params) {
@@ -52,8 +54,16 @@ void *luma_hw_open(const char *app_id,int width,int height,const char *codec) {
     LumaHW *ctx=calloc(1,sizeof(*ctx));if(!ctx)return NULL;
     ctx->width=width;ctx->height=height;
     ctx->log=fopen("/media/developer/com.denisefremov.luma/luma-hardware.log","a");
+    // The compositor reads the destination in its own 1920x1080 space, whatever
+    // the panel or the GL surface: panel pixels came out at 7680x4320 on a 4K TV.
     ctx->screen_w=1920;ctx->screen_h=1080;
-    SDL_webOSGetPanelResolution(&ctx->screen_w,&ctx->screen_h);
+    // On-TV experiment without a rebuild: "<width> <height>" in this file.
+    FILE *size=fopen("/media/developer/com.denisefremov.luma/smp-window","r");
+    if(size){
+        int w=0,h=0;
+        if(fscanf(size,"%d %d",&w,&h)==2&&w>0&&h>0){ctx->screen_w=w;ctx->screen_h=h;}
+        fclose(size);
+    }
     const char *id=SDL_webOSCreateExportedWindow(SDL_WEBOS_EXPORTED_WINDOW_TYPE_VIDEO);
     if(!id){report(ctx,"SDL_webOSCreateExportedWindow failed");goto fail;}
     snprintf(ctx->window,sizeof(ctx->window),"%s",id);
