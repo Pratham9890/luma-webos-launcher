@@ -6,8 +6,18 @@ use std::{
 
 pub fn default_path(webos: bool) -> Result<PathBuf, String> {
     if webos {
+        // Checking a TV folder writes and syncs a probe file, which is slow on
+        // busy flash: one answer serves the whole run.
         #[cfg(all(feature = "webos", unix))]
-        return tv_path();
+        {
+            static RESOLVED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            if let Some(path) = RESOLVED.get() {
+                return Ok(path.clone());
+            }
+            let path = tv_path()?;
+            let _ = RESOLVED.set(path.clone());
+            return Ok(path);
+        }
         #[cfg(not(all(feature = "webos", unix)))]
         return Err("TV storage requires a webOS build".into());
     }

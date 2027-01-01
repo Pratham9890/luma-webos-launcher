@@ -8,6 +8,7 @@ mod font;
 #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
 mod hw_wallpaper;
 mod i18n;
+mod inventory_cache;
 mod jellyfin;
 mod library;
 #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
@@ -1871,7 +1872,32 @@ fn run() -> Result<(), String> {
     } else {
         storage::load(&preferences_path)?
     };
+    // The wallpaper opens on its own threads while SDL, the window and the
+    // shaders start: it is the largest single job before the first frame.
+    let startup_wallpaper = (webos && initial_preferences.background != "video").then(|| {
+        let size = options
+            .resolution
+            .unwrap_or_else(|| initial_preferences.resolved_ui_size());
+        renderer::StartupWallpaper::start(
+            assets
+                .root
+                .join(format!("wallpapers/{}.jpg", initial_preferences.background))
+                .to_string_lossy()
+                .into_owned(),
+            size.width > 1920,
+        )
+    });
+    if webos && let Some(directory) = preferences_path.parent() {
+        renderer::set_program_cache(directory.join("shader-cache"));
+    }
     let mut state = State::new(initial_preferences);
+    // The apps of the last run show at once; the TV's answer replaces them.
+    let inventory_cache = (webos && options.script.is_empty() && options.test_extra_apps == 0)
+        .then(|| inventory_cache::path(&preferences_path));
+    if let Some(cached) = inventory_cache.as_deref().and_then(inventory_cache::load) {
+        state.inventory.inputs = cached.inputs;
+        state.show_apps(cached.apps);
+    }
     let _ = moonlight_service();
     // Desktop game-card mockup and game Home row, using synthetic preview entries.
     #[cfg(debug_assertions)]
@@ -2337,8 +2363,9 @@ fn run() -> Result<(), String> {
             drivers.join(", ")
         ));
     }
-    let ui_sound = ui_sound::UiSound::new(&sdl);
-    let sounds_on = |state: &State| state.preferences.ui_sounds && ui_sound.is_some();
+    // Opened after the first frame, and only when sounds are on.
+    let mut ui_sound = None;
+    let mut ui_sound_tried = false;
     let video = sdl.video().map_err(|error| {
         format!(
             "SDL video initialization: {error}; drivers: {}; XDG_RUNTIME_DIR={:?}; WAYLAND_DISPLAY={:?}",
@@ -2447,6 +2474,9 @@ fn run() -> Result<(), String> {
         state.preferences.heading_size_pct,
         state.preferences.text_size_pct,
     );
+    if let Some(wallpaper) = startup_wallpaper {
+        renderer.set_startup_wallpaper(wallpaper);
+    }
     startup_stage("renderer");
     // Only consult the TV release on TV, never change desktop defaults based on host files.
     let release = webos
@@ -2546,24 +2576,16 @@ fn run() -> Result<(), String> {
     let mut video_diag_count = 0usize;
     let mut still_preload_key = None;
     let mut stills_active = state.preferences.background == "video";
+    // Loaded after the first frame, and only once a video wallpaper is chosen.
     #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
-    let mut aerial_player = if webos {
-        match hw_wallpaper::Player::new() {
-            Ok(player) => Some(player),
-            Err(error) => {
-                eprintln!("Hardware wallpaper unavailable: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut aerial_player: Option<hw_wallpaper::Player> = None;
     #[cfg(not(all(feature = "webos", target_os = "linux", target_arch = "arm")))]
-    let mut aerial_player = webos.then(aerial_video::Player::new);
+    let mut aerial_player: Option<aerial_video::Player> = None;
+    let mut aerial_player_tried = !webos;
     let mut running = true;
     let mut queued_event = None;
     let mut text_active = false;
-    let mut initial_focus = options.script.is_empty();
+    let mut initial_focus = options.script.is_empty() && state.inventory.apps.is_empty();
     let scripted_input = !options.script.is_empty();
     let mut scene = compose(
         &mut state,
@@ -2641,6 +2663,22 @@ fn run() -> Result<(), String> {
                     id,
                 ));
             }
+        }
+        if !aerial_player_tried && presented > 0 && state.preferences.background == "video" {
+            aerial_player_tried = true;
+            #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
+            match hw_wallpaper::Player::new() {
+                Ok(player) => aerial_player = Some(player),
+                Err(error) => eprintln!("Hardware wallpaper unavailable: {error}"),
+            }
+            #[cfg(not(all(feature = "webos", target_os = "linux", target_arch = "arm")))]
+            {
+                aerial_player = Some(aerial_video::Player::new());
+            }
+        }
+        if !ui_sound_tried && presented > 0 && state.preferences.ui_sounds && !state.animating() {
+            ui_sound_tried = true;
+            ui_sound = ui_sound::UiSound::new(&sdl);
         }
         if webos && video_diag_count < 16 && frame.is_multiple_of(30) {
             let line = format!(
@@ -2831,6 +2869,22 @@ fn run() -> Result<(), String> {
         }
         while let Ok(response) = platform.receiver.try_recv() {
             match response {
+                Response::Apps(apps) => {
+                    if presented < 600 {
+                        startup_stage("app list");
+                    }
+                    let mut inventory = model::Inventory {
+                        apps,
+                        inputs: vec![],
+                    };
+                    scroll_preview::append(
+                        &mut inventory,
+                        options.test_extra_apps,
+                        state.preferences.language,
+                    );
+                    state.show_apps(inventory.apps);
+                    initial_focus = false;
+                }
                 Response::Inventory(Ok((mut inventory, warning))) => {
                     if std::mem::take(&mut state.reload_artwork) {
                         assets.artwork.reset();
@@ -2843,6 +2897,11 @@ fn run() -> Result<(), String> {
                         state.preferences.language,
                     );
                     state.set_inventory(inventory, warning);
+                    if let Some(path) = &inventory_cache
+                        && let Err(error) = inventory_cache::save(path, &state.inventory)
+                    {
+                        eprintln!("Luma app list cache: {error}");
+                    }
                     if initial_focus
                         && state.focus == Target::Nav(0)
                         && state.page == state::Page::Home
@@ -3171,6 +3230,10 @@ fn run() -> Result<(), String> {
                 } if window_id == window.id() => match win_event {
                     WindowEvent::Hidden | WindowEvent::Minimized => {
                         visible = false;
+                        // SDL answers the TV's "may the screensaver start?" for this
+                        // app even while another one is on screen. Hidden, Luma must
+                        // not keep the TV awake.
+                        video.enable_screen_saver();
                         press = None;
                         drag = None;
                         damage_tracker.reset();
@@ -3179,8 +3242,12 @@ fn run() -> Result<(), String> {
                         }
                         profile.pause();
                     }
-                    WindowEvent::FocusLost => press = None,
+                    WindowEvent::FocusLost => {
+                        video.enable_screen_saver();
+                        press = None;
+                    }
                     WindowEvent::Shown | WindowEvent::Restored | WindowEvent::FocusGained => {
+                        video.disable_screen_saver();
                         visible = true;
                         damage_tracker.reset();
                         state.dirty = true;
@@ -3306,7 +3373,7 @@ fn run() -> Result<(), String> {
                         }
                         _ => {}
                     }
-                    if sounds_on(&state)
+                    if state.preferences.ui_sounds
                         && (state.focus != focus_before || state.page != page_before)
                         && let Some(sound) = &ui_sound
                     {
@@ -3323,7 +3390,7 @@ fn run() -> Result<(), String> {
                         && held.target == state.focus
                     {
                         pending = state.activate();
-                        if sounds_on(&state)
+                        if state.preferences.ui_sounds
                             && let Some(sound) = &ui_sound
                         {
                             sound.select();

@@ -12,8 +12,8 @@ use crate::{
     weather::{self, Unit},
 };
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -56,7 +56,12 @@ pub struct Assets {
     pub heading_pct: Cell<u8>,
     pub text_pct: Cell<u8>,
     pub artwork: crate::app_artwork::Service,
+    /// Raw glyph metrics; the tables never change after load, so it never clears.
+    pub glyph_metrics: RefCell<HashMap<(char, bool, HeadingFont, TextFont, u16), f32>>,
+    /// Wrapped line counts per caption title and measuring key.
+    pub caption_lines: RefCell<HashMap<String, Vec<(CaptionKey, usize)>>>,
 }
+type CaptionKey = (u16, u32, TextFont, u8);
 impl Assets {
     pub fn load(root: PathBuf, webos: bool) -> Result<Self, String> {
         let load = |file: &str| {
@@ -80,17 +85,23 @@ impl Assets {
             heading_pct: Cell::new(100),
             text_pct: Cell::new(100),
             artwork: crate::app_artwork::Service::new(webos),
+            glyph_metrics: RefCell::new(HashMap::new()),
+            caption_lines: RefCell::new(HashMap::new()),
         })
     }
     fn path(&self, path: impl AsRef<Path>) -> String {
         self.root.join(path).to_string_lossy().into_owned()
     }
 
-    /// Exact glyph metrics, matched to the renderer's live font selection.
-    fn glyph_advance(&self, c: char, style: TextStyle) -> f32 {
+    /// The font table's advance for one glyph, before size and scale.
+    fn glyph_metric(&self, c: char, style: TextStyle) -> f32 {
         let display = style.display.unwrap_or(false);
         let heading = style.heading_override.unwrap_or(self.active_heading.get());
         let body = style.text_override.unwrap_or(self.active_text.get());
+        let cached = (c, display, heading, body, style.weight);
+        if let Some(metric) = self.glyph_metrics.borrow().get(&cached).copied() {
+            return metric;
+        }
         let family = if display { heading.id() } else { body.id() };
         let weight = if display {
             if family == "nunito" {
@@ -122,12 +133,8 @@ impl Assets {
                 400
             }
         );
-        let base = if display {
-            heading.scale() * self.heading_pct.get() as f32 / 100.
-        } else {
-            body.scale() * self.text_pct.get() as f32 / 100.
-        };
-        self.catalog_metrics
+        let metric = self
+            .catalog_metrics
             .get(&key)
             .and_then(|m| m.get(&c))
             .or_else(|| {
@@ -145,9 +152,21 @@ impl Assets {
                     .and_then(|m| m.get(&c))
             })
             .copied()
-            .unwrap_or(if c == ' ' { 0.28 } else { 0.53 })
-            * style.size
-            * base
+            .unwrap_or(if c == ' ' { 0.28 } else { 0.53 });
+        self.glyph_metrics.borrow_mut().insert(cached, metric);
+        metric
+    }
+    /// Exact glyph metrics, matched to the renderer's live font selection.
+    fn glyph_advance(&self, c: char, style: TextStyle) -> f32 {
+        let display = style.display.unwrap_or(false);
+        let heading = style.heading_override.unwrap_or(self.active_heading.get());
+        let body = style.text_override.unwrap_or(self.active_text.get());
+        let base = if display {
+            heading.scale() * self.heading_pct.get() as f32 / 100.
+        } else {
+            body.scale() * self.text_pct.get() as f32 / 100.
+        };
+        self.glyph_metric(c, style) * style.size * base
     }
     fn char_width(&self, c: char, style: TextStyle, digit_max: f32) -> f32 {
         let display = style.display.unwrap_or(false);
@@ -214,6 +233,32 @@ impl Assets {
                 used += w;
             }
         }
+        lines
+    }
+
+    /// Wrapped line count for a caption, memoized per title and measuring key.
+    fn caption_lines(&self, title: &str, style: TextStyle, width: f32) -> usize {
+        let key = (
+            style.weight,
+            width.to_bits(),
+            self.active_text.get(),
+            self.text_pct.get(),
+        );
+        let cached = self
+            .caption_lines
+            .borrow()
+            .get(title)
+            .and_then(|entries| entries.iter().find(|(k, _)| *k == key))
+            .map(|(_, lines)| *lines);
+        if let Some(lines) = cached {
+            return lines;
+        }
+        let lines = self.lines(title, style, width);
+        let mut cache = self.caption_lines.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.entry(title.to_owned()).or_default().push((key, lines));
         lines
     }
 }
@@ -1491,7 +1536,8 @@ fn caption_height(state: &State, assets: &Assets, app: &App, width: f32) -> f32 
         -0.02,
     )
     .leading(1.4);
-    (assets.lines(title, style, width - 8.) as f32 * style.size * style.line_height).max(49.28)
+    let lines = assets.caption_lines(title, style, width - 8.) as f32;
+    (lines * style.size * style.line_height).max(49.28)
 }
 
 fn brand_mark(out: &mut Scene, assets: &Assets, app: &App, rect: Rect, language: Language) {
@@ -5151,6 +5197,8 @@ mod tabular_layout_tests {
             heading_pct: std::cell::Cell::new(100),
             text_pct: std::cell::Cell::new(100),
             artwork: crate::app_artwork::Service::new(false),
+            glyph_metrics: RefCell::new(HashMap::new()),
+            caption_lines: RefCell::new(HashMap::new()),
         };
         for font in HeadingFont::ALL {
             assets.active_heading.set(font);
@@ -5159,5 +5207,61 @@ mod tabular_layout_tests {
             let zero = assets.width("00:00", style);
             assert!((one - zero).abs() < 0.01, "{font:?}: {one} != {zero}");
         }
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    fn assets() -> Assets {
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            "inter-text-500".to_string(),
+            BTreeMap::from([('a', 0.5), ('b', 0.6), (' ', 0.28), ('W', 0.9)]),
+        );
+        Assets {
+            root: PathBuf::new(),
+            version: "test".into(),
+            metrics: BTreeMap::new(),
+            catalog_metrics: maps,
+            active_heading: Cell::new(HeadingFont::default()),
+            active_text: Cell::new(TextFont::default()),
+            heading_pct: Cell::new(100),
+            text_pct: Cell::new(100),
+            artwork: crate::app_artwork::Service::new(false),
+            glyph_metrics: RefCell::new(HashMap::new()),
+            caption_lines: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn width_repeats_exactly_and_scales_with_the_raw_metrics() {
+        let assets = assets();
+        let style = TextStyle::new(18.).weight(500);
+        let a = assets.width("a", style);
+        let ab = assets.width("ab", style);
+        assert_eq!(ab.to_bits(), assets.width("ab", style).to_bits());
+        assert_eq!(assets.glyph_metrics.borrow().len(), 2);
+        let expected = a * (0.5 + 0.6) / 0.5;
+        assert!((ab - expected).abs() < 0.001, "{ab} != {expected}");
+    }
+
+    #[test]
+    fn caption_lines_repeats_and_matches_lines_per_width_and_text_size() {
+        let assets = assets();
+        let style = text(17.6, 450, -0.02).leading(1.4);
+        let title = "A long enough caption to wrap over several lines here";
+        let narrow = assets.caption_lines(title, style, 120.);
+        assert_eq!(narrow, assets.lines(title, style, 120.));
+        assert_eq!(narrow, assets.caption_lines(title, style, 120.));
+        let wide = assets.caption_lines(title, style, 480.);
+        assert_eq!(wide, assets.lines(title, style, 480.));
+        assert!(wide < narrow, "{wide} !< {narrow}");
+        assets.text_pct.set(140);
+        let bigger = assets.caption_lines(title, style, 120.);
+        assert_eq!(bigger, assets.lines(title, style, 120.));
+        assert!(bigger > narrow, "{bigger} !> {narrow}");
+        assert_eq!(assets.caption_lines.borrow().len(), 1);
     }
 }

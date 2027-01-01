@@ -24,6 +24,8 @@ fn scene(state: &State) -> view::Scene {
         heading_pct: std::cell::Cell::new(state.preferences.heading_size_pct),
         text_pct: std::cell::Cell::new(state.preferences.text_size_pct),
         artwork: crate::app_artwork::Service::new(false),
+        glyph_metrics: std::cell::RefCell::new(std::collections::HashMap::new()),
+        caption_lines: std::cell::RefCell::new(std::collections::HashMap::new()),
     };
     let navigation = view::navigation_for(&assets, state.preferences.language, false);
     view::scene_with_pill(
@@ -1635,6 +1637,8 @@ fn motion_tabs_preserve_two_layers_on_first_frame_and_retarget_without_stacking(
         heading_pct: std::cell::Cell::new(100),
         text_pct: std::cell::Cell::new(100),
         artwork: crate::app_artwork::Service::new(false),
+        glyph_metrics: std::cell::RefCell::new(std::collections::HashMap::new()),
+        caption_lines: std::cell::RefCell::new(std::collections::HashMap::new()),
     };
     let now = time::OffsetDateTime::UNIX_EPOCH;
     let nav = view::navigation_for(&assets, state.preferences.language, false);

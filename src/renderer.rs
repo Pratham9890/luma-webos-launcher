@@ -497,6 +497,57 @@ struct Batch {
     round: Option<(Rect, f32)>,
 }
 
+/// The Home wallpaper and its frost copy, decoded once on their own threads
+/// while the rest of the launcher starts: the first Home frame then neither
+/// reads a 4K JPEG on the GL thread nor opens the same picture twice.
+pub struct StartupWallpaper {
+    /// The `wallpapers/<name>.jpg` the frost is made from.
+    source: String,
+    /// The file the plate draws: `source`, or its `@2x` sibling.
+    file: String,
+    image: Option<std::thread::JoinHandle<Option<image::RgbaImage>>>,
+    frost: Option<std::thread::JoinHandle<Option<image::RgbaImage>>>,
+}
+
+impl StartupWallpaper {
+    pub fn start(source: String, high_resolution: bool) -> Self {
+        let file = if high_resolution {
+            let original = Path::new(&source);
+            let variant = original.with_file_name(format!(
+                "{}@2x.jpg",
+                original.file_stem().unwrap_or_default().to_string_lossy()
+            ));
+            if variant.is_file() {
+                variant.to_string_lossy().into_owned()
+            } else {
+                source.clone()
+            }
+        } else {
+            source.clone()
+        };
+        // A thread that cannot start leaves its handle None and the caller
+        // decodes on the GL thread as before.
+        let picture = file.clone();
+        let image = std::thread::Builder::new()
+            .name("luma-wallpaper".into())
+            .spawn(move || open_image(&picture).ok().map(|image| image.into_rgba8()))
+            .ok();
+        // The frost always comes from the full picture, so the glass looks the
+        // same whether or not the @2x variant is the one drawn.
+        let picture = source.clone();
+        let frost = std::thread::Builder::new()
+            .name("luma-frost".into())
+            .spawn(move || open_image(&picture).ok().map(|image| frost_pixels(&image)))
+            .ok();
+        Self {
+            source,
+            file,
+            image,
+            frost,
+        }
+    }
+}
+
 pub struct Renderer {
     program: GLuint,
     flat_program: GLuint,
@@ -536,6 +587,9 @@ pub struct Renderer {
     textures: HashMap<String, Option<Texture>>,
     stills: StillLoader,
     posters: PosterLoader,
+    // The wallpaper main decoded while starting, until image() and frost()
+    // have taken their pixels.
+    startup_wallpaper: Option<StartupWallpaper>,
     vectors: HashMap<String, Option<vector::Mesh>>,
     atlas: Atlas,
     icons: HashMap<String, Vec<IconSize>>,
@@ -737,6 +791,7 @@ impl Renderer {
             textures: HashMap::new(),
             stills: StillLoader::new(),
             posters: PosterLoader::new(),
+            startup_wallpaper: None,
             vectors: HashMap::new(),
             atlas: Atlas::new(atlas_fbo),
             icons: HashMap::new(),
@@ -1724,9 +1779,25 @@ impl Renderer {
         }
     }
 
+    /// Hand the wallpaper main decoded while starting to the first Home frame.
+    pub fn set_startup_wallpaper(&mut self, wallpaper: StartupWallpaper) {
+        self.startup_wallpaper = Some(wallpaper);
+    }
+
+    /// Both startup handles are taken: nothing is left to wait for.
+    fn drop_spent_startup_wallpaper(&mut self) {
+        if self
+            .startup_wallpaper
+            .as_ref()
+            .is_some_and(|wallpaper| wallpaper.image.is_none() && wallpaper.frost.is_none())
+        {
+            self.startup_wallpaper = None;
+        }
+    }
+
     fn image(&mut self, path: &str, mut rect: Rect, radius: f32, contain: bool, tint: Color) {
         if let Some(source) = path.strip_suffix("#frost") {
-            self.frost(source, rect, radius, tint, None);
+            self.frost(source, rect, radius, tint, None, 1.);
             return;
         }
         if let Some(source) = path.strip_suffix("#async") {
@@ -1827,15 +1898,28 @@ impl Renderer {
         };
         let frame = self.frame;
         if !self.textures.contains_key(&path) {
-            let uploaded = match open_image(&path) {
-                Ok(image) => {
-                    let image = image.into_rgba8();
-                    Some(texture(image.width(), image.height(), image.as_raw()))
-                }
-                Err(error) => {
-                    eprintln!("Artwork {path}: {error}");
-                    None
-                }
+            // The wallpaper main decoded while starting: take those pixels
+            // instead of reading the big JPEG again on the GL thread.
+            let startup = self
+                .startup_wallpaper
+                .as_mut()
+                .filter(|wallpaper| wallpaper.file == path)
+                .and_then(|wallpaper| wallpaper.image.take())
+                .and_then(|handle| handle.join().ok().flatten())
+                .map(|image| texture(image.width(), image.height(), image.as_raw()));
+            self.drop_spent_startup_wallpaper();
+            let uploaded = match startup {
+                Some(uploaded) => Some(uploaded),
+                None => match open_image(&path) {
+                    Ok(image) => {
+                        let image = image.into_rgba8();
+                        Some(texture(image.width(), image.height(), image.as_raw()))
+                    }
+                    Err(error) => {
+                        eprintln!("Artwork {path}: {error}");
+                        None
+                    }
+                },
             };
             self.textures.insert(path.clone(), uploaded);
         }
@@ -1992,12 +2076,38 @@ impl Renderer {
 
     /// Frosted glass under a plate: the full-screen image `source`, blurred
     /// once at 240x135 and stretched back, shown only inside `rect`.
-    fn frost(&mut self, source: &str, rect: Rect, radius: f32, tint: Color, fill: Option<Color>) {
+    /// `opacity` is the alpha of the baked plate quad, for a plate mid-fade.
+    fn frost(
+        &mut self,
+        source: &str,
+        rect: Rect,
+        radius: f32,
+        tint: Color,
+        fill: Option<Color>,
+        opacity: f32,
+    ) {
         let key = format!("{source}#frost");
         if !self.textures.contains_key(&key) && self.stills.pending.contains(source) {
             self.upload_stills(Some(source));
         }
         let frame = self.frame;
+        // The frost main decoded while starting: joined before the entry
+        // borrow below, since joining may wait on that thread.
+        let startup = if self.textures.contains_key(&key) {
+            None
+        } else {
+            self.startup_wallpaper
+                .as_mut()
+                .filter(|wallpaper| wallpaper.source == source)
+                .and_then(|wallpaper| wallpaper.frost.take())
+                .and_then(|handle| handle.join().ok().flatten())
+        };
+        if let Some(blurred) = startup {
+            let uploaded = texture(blurred.width(), blurred.height(), blurred.as_raw());
+            self.frost_pixels.insert(source.into(), blurred.into_raw());
+            self.textures.insert(key.clone(), Some(uploaded));
+        }
+        self.drop_spent_startup_wallpaper();
         let plain = self
             .textures
             .entry(key)
@@ -2030,7 +2140,9 @@ impl Renderer {
             return;
         };
         // A baked plate stores frost * tint * (1 - a) + fill * a, exactly
-        // what the two blended layers produced, and draws untinted.
+        // what the two blended layers produced, and draws untinted. A plate
+        // that is still fading bakes at full strength and draws the quad with
+        // the alpha both layers had together, so the glass stays one layer.
         let q = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
         let baked_key = format!(
             "{source}#frost#{:02x}{:02x}{:02x}#{:02x}{:02x}{:02x}{:02x}",
@@ -2044,14 +2156,15 @@ impl Renderer {
         );
         if !self.textures.contains_key(&baked_key) {
             let Some(pixels) = self.frost_pixels.get(source) else {
-                // No CPU copy (yet): the two original layers.
+                // No CPU copy (yet): the two original layers, the fill's alpha
+                // scaled by the plate's fade so the glass is not drawn twice.
                 self.quad(rect, uv, plain_radius, 0., tint, plain_id);
                 self.quad(
                     rect,
                     [0., 0., 1., 1.],
                     plain_radius,
                     0.,
-                    fill,
+                    [fill[0], fill[1], fill[2], fill[3] * tint[3]],
                     self.white.id,
                 );
                 return;
@@ -2074,7 +2187,7 @@ impl Renderer {
         };
         baked.frame = frame;
         let id = baked.id;
-        self.quad(rect, uv, plain_radius, 0., [1.; 4], id);
+        self.quad(rect, uv, plain_radius, 0., [1., 1., 1., opacity], id);
     }
 
     fn vector_image(&mut self, path: &str, mut rect: Rect, contain: bool, tint: Color) {
@@ -2512,8 +2625,12 @@ impl Renderer {
                     merged_next = true;
                     continue;
                 }
-                // Frost + the plate's translucent fill become one opaque quad
-                // with the fill baked into the 240x135 frost texture.
+                // Frost + the plate's translucent fill become one quad with
+                // the fill baked into the 240x135 frost texture. A plate that
+                // is still fading keeps that one layer too: the fill is baked
+                // at full strength and the quad carries the fade, so the
+                // wallpaper never shows through two separate translucent
+                // layers at once.
                 (
                     Draw::TintedImage(path, rect, radius, false, tint),
                     Some(Draw::Shape(fill_rect, fill_radius, border, fill)),
@@ -2521,10 +2638,26 @@ impl Renderer {
                     && *border == 0.
                     && fill_rect == rect
                     && fill_radius == radius
-                    && tint[3] >= 0.999
+                    && tint[3] > 0.02
                     && let Some(source) = opaque_frost(path) =>
                 {
-                    self.frost(source, *rect, *radius, *tint, Some(*fill));
+                    let p = tint[3];
+                    if p >= 0.999 {
+                        self.frost(source, *rect, *radius, *tint, Some(*fill), 1.);
+                    } else {
+                        // The fill's alpha before the fade, and the alpha the
+                        // two layers had together, which the baked quad draws.
+                        let a = (fill[3] / p).min(1.);
+                        let q = p + a * p - a * p * p;
+                        self.frost(
+                            source,
+                            *rect,
+                            *radius,
+                            *tint,
+                            Some([fill[0], fill[1], fill[2], a]),
+                            q,
+                        );
+                    }
                     merged_next = true;
                     continue;
                 }
@@ -3669,7 +3802,96 @@ fn compile(kind: GLenum, source: &str) -> Result<GLuint, String> {
     }
 }
 
+/// Where linked program binaries are kept between launches: compiling the
+/// shaders is a large part of the launcher's startup on TV GPUs.
+static PROGRAM_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_program_cache(directory: PathBuf) {
+    let _ = PROGRAM_CACHE.set(directory);
+}
+
+/// The cache file for these sources on this exact driver; any change misses the cache.
+fn program_cache_file(vertex: &str, fragment: &str, attributes: &[&CStr]) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let directory = PROGRAM_CACHE.get()?;
+    if !gl::ProgramBinary::is_loaded() || !gl::GetProgramBinary::is_loaded() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in [gl::VENDOR, gl::RENDERER, gl::VERSION] {
+        gl_string(name).hash(&mut hasher);
+    }
+    (vertex, fragment, attributes).hash(&mut hasher);
+    Some(directory.join(format!("{:016x}.bin", hasher.finish())))
+}
+
+fn load_program_binary(file: &Path) -> Option<GLuint> {
+    let bytes = std::fs::read(file).ok()?;
+    let format = GLenum::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let binary = &bytes[4..];
+    unsafe {
+        let program = gl::CreateProgram();
+        gl::ProgramBinary(program, format, binary.as_ptr().cast(), binary.len() as i32);
+        let mut success = 0;
+        gl::GetProgramiv(program, gl::LINK_STATUS, &mut success);
+        if success == 0 {
+            // A driver update or a damaged file: compile from source instead.
+            gl::DeleteProgram(program);
+            let _ = std::fs::remove_file(file);
+            return None;
+        }
+        Some(program)
+    }
+}
+
+fn save_program_binary(program: GLuint, file: &Path) {
+    unsafe {
+        let mut length = 0;
+        gl::GetProgramiv(program, gl::PROGRAM_BINARY_LENGTH, &mut length);
+        if length <= 0 {
+            return;
+        }
+        let mut binary = vec![0u8; length as usize];
+        let mut written = 0;
+        let mut format = 0;
+        gl::GetProgramBinary(
+            program,
+            length,
+            &mut written,
+            &mut format,
+            binary.as_mut_ptr().cast(),
+        );
+        if written <= 0 {
+            return;
+        }
+        binary.truncate(written as usize);
+        let mut bytes = format.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&binary);
+        // Write beside, then rename: a crash never leaves a truncated binary in place.
+        let partial = file.with_extension("partial");
+        if file
+            .parent()
+            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && std::fs::write(&partial, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&partial, file);
+        }
+    }
+}
+
 fn link(vertex: &str, fragment: &str, attributes: &[&CStr]) -> Result<GLuint, String> {
+    let cache = program_cache_file(vertex, fragment, attributes);
+    if let Some(program) = cache.as_deref().and_then(load_program_binary) {
+        return Ok(program);
+    }
+    let program = link_source(vertex, fragment, attributes)?;
+    if let Some(file) = cache {
+        save_program_binary(program, &file);
+    }
+    Ok(program)
+}
+
+fn link_source(vertex: &str, fragment: &str, attributes: &[&CStr]) -> Result<GLuint, String> {
     let vertex = compile(gl::VERTEX_SHADER, vertex)?;
     let fragment = match compile(gl::FRAGMENT_SHADER, fragment) {
         Ok(fragment) => fragment,
@@ -3686,6 +3908,13 @@ fn link(vertex: &str, fragment: &str, attributes: &[&CStr]) -> Result<GLuint, St
         gl::AttachShader(program, fragment);
         for (index, name) in attributes.iter().enumerate() {
             gl::BindAttribLocation(program, index as u32, name.as_ptr());
+        }
+        if PROGRAM_CACHE.get().is_some() && gl::ProgramParameteri::is_loaded() {
+            gl::ProgramParameteri(
+                program,
+                gl::PROGRAM_BINARY_RETRIEVABLE_HINT,
+                gl::TRUE as i32,
+            );
         }
         gl::LinkProgram(program);
         gl::DeleteShader(vertex);

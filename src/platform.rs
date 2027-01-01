@@ -46,6 +46,8 @@ pub enum Request {
     Signals,
 }
 pub enum Response {
+    /// The app list, sent as soon as it is known; the full inventory follows.
+    Apps(Vec<App>),
     Inventory(Result<(Inventory, Option<String>), String>),
     Launched(Result<(), String>),
     /// `None` when Homebrew Channel has no root: Luma runs as a plain app.
@@ -70,6 +72,8 @@ pub enum RootSet {
 
 pub struct Platform {
     sender: mpsc::Sender<Request>,
+    /// Slow reads of the TV's state, kept apart so opening an app never waits for them.
+    queries: mpsc::Sender<Request>,
     pub receiver: mpsc::Receiver<Response>,
     pub webos: bool,
 }
@@ -77,100 +81,115 @@ pub struct Platform {
 impl Platform {
     pub fn new(webos: bool) -> Self {
         let (sender, requests) = mpsc::channel();
+        let (queries, query_requests) = mpsc::channel();
         let (responses, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(request) = requests.recv() {
-                let response = match request {
-                    Request::Refresh => Response::Inventory(if webos {
-                        inventory()
-                    } else {
-                        Ok((demo_inventory(), None))
-                    }),
-                    Request::Signals => Response::Signals(if webos {
-                        hdmi_signals().unwrap_or_default()
-                    } else {
-                        vec![]
-                    }),
-                    Request::Root(change) => Response::Root(if webos {
-                        root_features(change)
-                    } else {
-                        Ok(std::env::var_os("LUMA_ROOT_PREVIEW").map(|_| RootStatus {
-                            wake: true,
-                            home_auto_launch: Some(false),
-                        }))
-                    }),
-                    Request::WebPlayer(params) => Response::Launched(if webos {
-                        // Launch directly. A getAppInfo preflight may require extra
-                        // permissions on some webOS versions even when launching works.
-                        // Report the missing companion clearly without masking other errors.
-                        call(
-                            "luna://com.webos.applicationManager/launch",
-                            json!({"id": WEB_PLAYER_ID, "params": params}),
-                        )
-                        .map(|_| ())
-                        .map_err(|launch_error| {
-                            if player_not_installed(&launch_error)
-                                || call(
-                                    "luna://com.webos.applicationManager/getAppInfo",
-                                    json!({"id": WEB_PLAYER_ID}),
-                                )
-                                .err()
-                                .is_some_and(|error| player_not_installed(&error))
-                            {
-                                INSTALL_PLAYER_MESSAGE.to_owned()
-                            } else {
-                                launch_error
-                            }
-                        })
-                    } else {
-                        Ok(())
-                    }),
-                    Request::MoonlightLaunch(link, id) => Response::Launched(if webos {
-                        call("luna://com.webos.applicationManager/launch",
-                            json!({"id":"com.limelight.webos","params":crate::moonlight::launch_params(&link,id)}))
-                        .map(|_| ())
-                    } else {
-                        Ok(())
-                    }),
-                    Request::CloseApp(id) => {
-                        if webos && valid_app_id(&id) {
-                            let _ = call(
-                                "luna://com.webos.service.applicationmanager/closeByAppId",
-                                json!({ "id": id }),
-                            );
-                        }
-                        continue;
-                    }
-                    Request::Launch(id) => Response::Launched(if webos {
-                        if crate::scroll_preview::is_placeholder(&id) {
-                            Err("Scroll preview cards cannot be launched".into())
-                        } else if !valid_app_id(&id) {
-                            Err("Invalid application identifier".into())
-                        } else {
-                            call(
-                                "luna://com.webos.applicationManager/launch",
-                                json!({"id": id}),
-                            )
-                            .map(|_| ())
-                        }
-                    } else {
-                        Ok(())
-                    }),
-                };
-                if responses.send(response).is_err() {
-                    break;
-                }
-            }
-        });
+        let query_responses = responses.clone();
+        thread::spawn(move || serve(&requests, &responses, webos));
+        thread::spawn(move || serve(&query_requests, &query_responses, webos));
         Self {
             sender,
+            queries,
             receiver,
             webos,
         }
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.sender.send(request);
+        let queue = match request {
+            Request::Refresh | Request::Root(_) | Request::Signals => &self.queries,
+            _ => &self.sender,
+        };
+        let _ = queue.send(request);
+    }
+}
+
+fn serve(requests: &mpsc::Receiver<Request>, responses: &mpsc::Sender<Response>, webos: bool) {
+    while let Ok(request) = requests.recv() {
+        let response = match request {
+            Request::Refresh => Response::Inventory(if webos {
+                inventory(|apps| {
+                    let _ = responses.send(Response::Apps(apps));
+                })
+            } else {
+                Ok((demo_inventory(), None))
+            }),
+            Request::Signals => Response::Signals(if webos {
+                hdmi_signals().unwrap_or_default()
+            } else {
+                vec![]
+            }),
+            Request::Root(change) => Response::Root(if webos {
+                root_features(change)
+            } else {
+                Ok(std::env::var_os("LUMA_ROOT_PREVIEW").map(|_| RootStatus {
+                    wake: true,
+                    home_auto_launch: Some(false),
+                }))
+            }),
+            Request::WebPlayer(params) => Response::Launched(if webos {
+                // Launch directly. A getAppInfo preflight may require extra
+                // permissions on some webOS versions even when launching works.
+                // Report the missing companion clearly without masking other errors.
+                call(
+                    "luna://com.webos.applicationManager/launch",
+                    json!({"id": WEB_PLAYER_ID, "params": params}),
+                )
+                .map(|_| ())
+                .map_err(|launch_error| {
+                    if player_not_installed(&launch_error)
+                        || call(
+                            "luna://com.webos.applicationManager/getAppInfo",
+                            json!({"id": WEB_PLAYER_ID}),
+                        )
+                        .err()
+                        .is_some_and(|error| player_not_installed(&error))
+                    {
+                        INSTALL_PLAYER_MESSAGE.to_owned()
+                    } else {
+                        launch_error
+                    }
+                })
+            } else {
+                Ok(())
+            }),
+            Request::MoonlightLaunch(link, id) => Response::Launched(if webos {
+                let params = crate::moonlight::launch_params(&link, id);
+                call(
+                    "luna://com.webos.applicationManager/launch",
+                    json!({"id": "com.limelight.webos", "params": params}),
+                )
+                .map(|_| ())
+            } else {
+                Ok(())
+            }),
+            Request::CloseApp(id) => {
+                if webos && valid_app_id(&id) {
+                    let _ = call(
+                        "luna://com.webos.service.applicationmanager/closeByAppId",
+                        json!({ "id": id }),
+                    );
+                }
+                continue;
+            }
+            Request::Launch(id) => Response::Launched(if webos {
+                if crate::scroll_preview::is_placeholder(&id) {
+                    Err("Scroll preview cards cannot be launched".into())
+                } else if !valid_app_id(&id) {
+                    Err("Invalid application identifier".into())
+                } else {
+                    call(
+                        "luna://com.webos.applicationManager/launch",
+                        json!({"id": id}),
+                    )
+                    .map(|_| ())
+                }
+            } else {
+                Ok(())
+            }),
+        };
+        if responses.send(response).is_err() {
+            break;
+        }
     }
 }
 
@@ -457,11 +476,13 @@ pub fn parse_signals(reply: &Value) -> Vec<(u8, bool)> {
         .collect()
 }
 
-fn inventory() -> Result<(Inventory, Option<String>), String> {
+/// `first` gets the apps before the inputs are asked for: those take two more calls.
+fn inventory(first: impl FnOnce(Vec<App>)) -> Result<(Inventory, Option<String>), String> {
     let apps = normalize_apps(&inventory_read(
         "luna://com.webos.applicationManager/listApps",
         "apps",
     )?)?;
+    first(apps.clone());
     let inputs = inventory_read("luna://com.webos.service.eim/getAllInputStatus", "devices")
         .and_then(|raw| normalize_inputs(&raw));
     match inputs {

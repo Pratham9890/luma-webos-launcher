@@ -1488,18 +1488,16 @@ impl State {
             .filter(|app| {
                 self.preferences.hidden.contains(&app.id) == (filter == 5)
                     && (filter == 0 || filter == 5 || app.category == CATEGORIES[filter - 1])
-                    && app.title.to_lowercase().contains(&query)
+                    && (query.is_empty() || app.title.to_lowercase().contains(&query))
             })
             .collect();
-        apps.sort_by(|a, b| {
-            let rank = |app: &App| {
-                ids.iter()
-                    .position(|id| id == &app.id)
-                    .unwrap_or(usize::MAX)
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        // Runs every frame: one key per app, not two lowercase copies per comparison.
+        apps.sort_by_cached_key(|app| {
+            let rank = ids
+                .iter()
+                .position(|id| id == &app.id)
+                .unwrap_or(usize::MAX);
+            (rank, app.title.to_lowercase())
         });
         apps
     }
@@ -1702,10 +1700,23 @@ impl State {
         }
     }
 
+    /// The app list alone, from the last run or ahead of the slower inputs: tiles
+    /// show at once, and the full inventory that follows ends the loading state.
+    pub fn show_apps(&mut self, apps: Vec<App>) {
+        let first = self.inventory.apps.is_empty();
+        self.inventory.apps = apps;
+        self.dirty = true;
+        self.reconcile_focus();
+        if first && self.page == Page::Home && self.focus == Target::Nav(0) {
+            self.focus = self.first_content();
+        }
+    }
+
     pub fn set_inventory(&mut self, next: Inventory, warning: Option<String>) {
+        // Launch focus is the first Favorites tile, not the navigation. Once
+        // tiles are up, a focus on the navigation is the user's own choice.
+        let first_load = self.loading && self.inventory.apps.is_empty();
         self.inventory.apps = next.apps;
-        // Launch focus is the first Favorites tile, not the navigation.
-        let first_load = self.loading;
         if let Some(warning) = warning {
             self.notify(warning);
         } else {

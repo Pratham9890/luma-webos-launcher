@@ -358,6 +358,8 @@ fn visible_cards_switch_from_fallback_to_installed_artwork_without_an_icon_map()
         active_text: std::cell::Cell::new(crate::typography::TextFont::default()),
         heading_pct: std::cell::Cell::new(100),
         text_pct: std::cell::Cell::new(100),
+        glyph_metrics: std::cell::RefCell::new(std::collections::HashMap::new()),
+        caption_lines: std::cell::RefCell::new(std::collections::HashMap::new()),
         artwork: Service::with_loader(true, |_| {
             decode(&encoded(ImageFormat::Png, 32, 32, [24, 40, 56, 255]))
         }),
