@@ -258,7 +258,10 @@ impl Assets {
         if cache.len() >= 1024 {
             cache.clear();
         }
-        cache.entry(title.to_owned()).or_default().push((key, lines));
+        cache
+            .entry(title.to_owned())
+            .or_default()
+            .push((key, lines));
         lines
     }
 }
