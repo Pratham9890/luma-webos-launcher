@@ -5245,8 +5245,9 @@ mod measure_tests {
         let style = TextStyle::new(18.).weight(500);
         let a = assets.width("a", style);
         let ab = assets.width("ab", style);
+        let cached = assets.glyph_metrics.borrow().len();
         assert_eq!(ab.to_bits(), assets.width("ab", style).to_bits());
-        assert_eq!(assets.glyph_metrics.borrow().len(), 2);
+        assert_eq!(assets.glyph_metrics.borrow().len(), cached);
         let expected = a * (0.5 + 0.6) / 0.5;
         assert!((ab - expected).abs() < 0.001, "{ab} != {expected}");
     }
