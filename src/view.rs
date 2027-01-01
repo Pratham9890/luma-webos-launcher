@@ -57,10 +57,11 @@ pub struct Assets {
     pub text_pct: Cell<u8>,
     pub artwork: crate::app_artwork::Service,
     /// Raw glyph metrics; the tables never change after load, so it never clears.
-    pub glyph_metrics: RefCell<HashMap<(char, bool, HeadingFont, TextFont, u16), f32>>,
+    pub glyph_metrics: RefCell<HashMap<GlyphKey, f32>>,
     /// Wrapped line counts per caption title and measuring key.
     pub caption_lines: RefCell<HashMap<String, Vec<(CaptionKey, usize)>>>,
 }
+type GlyphKey = (char, bool, HeadingFont, TextFont, u16);
 type CaptionKey = (u16, u32, TextFont, u8);
 impl Assets {
     pub fn load(root: PathBuf, webos: bool) -> Result<Self, String> {
