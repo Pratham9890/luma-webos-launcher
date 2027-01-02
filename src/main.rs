@@ -1874,7 +1874,12 @@ fn run() -> Result<(), String> {
     };
     // The wallpaper opens on its own threads while SDL, the window and the
     // shaders start: it is the largest single job before the first frame.
-    let startup_wallpaper = (webos && initial_preferences.background != "video").then(|| {
+    // A video wallpaper starts on its clip's still, which has no @2x variant.
+    let startup_wallpaper = webos.then(|| {
+        if initial_preferences.background == "video" {
+            let still = view::video_still_path(&assets, initial_preferences.video_index);
+            return renderer::StartupWallpaper::start(still, false);
+        }
         let size = options
             .resolution
             .unwrap_or_else(|| initial_preferences.resolved_ui_size());

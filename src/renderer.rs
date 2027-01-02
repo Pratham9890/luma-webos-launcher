@@ -1984,7 +1984,12 @@ impl Renderer {
         for path in paths {
             let resident = self.textures.contains_key(path)
                 && self.textures.contains_key(&format!("{path}#frost"));
-            if resident || self.stills.pending.contains(path) {
+            // The still main started decoding before the window opened.
+            let starting = self
+                .startup_wallpaper
+                .as_ref()
+                .is_some_and(|wallpaper| wallpaper.source == *path);
+            if resident || starting || self.stills.pending.contains(path) {
                 continue;
             }
             if self.stills.requests.send((path.clone(), true)).is_ok() {
