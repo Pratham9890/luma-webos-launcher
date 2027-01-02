@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "pacer.h"
 
@@ -31,6 +32,11 @@ struct smp_player {
      * feeding one, whichever gets there first - see ensure_playing(). */
     bool play_issued;
     bool playing;
+    /* The player is being closed: the pipeline's thread must not call the API again. */
+    bool closing;
+    /* API calls the pipeline's thread is inside of - see callback_enter(). */
+    int callback_calls;
+    pthread_cond_t callback_idle;
     int64_t start_ns;
     int64_t frames_rendered;
     int64_t last_rendered_pts;
@@ -57,6 +63,31 @@ static bool plane_noop_prepare(void *self, smp_load_params *params) {
 }
 
 static void load_callback(int type, int64_t num_value, const char *str_value, void *user);
+
+/*
+ * Guards API calls made from the Load callback.
+ *
+ * The callback runs on the pipeline's thread with the pipeline's observer lock held, and
+ * Play() then wants the API's own lock. Unload() takes the same two locks in the opposite
+ * order, so an unload that meets LOADCOMPLETED halfway stops both threads for good.
+ */
+static bool callback_enter(smp_player *player) {
+    pthread_mutex_lock(&player->lock);
+    bool open = !player->closing;
+    if (open) {
+        player->callback_calls++;
+    }
+    pthread_mutex_unlock(&player->lock);
+    return open;
+}
+
+static void callback_leave(smp_player *player) {
+    pthread_mutex_lock(&player->lock);
+    if (--player->callback_calls == 0) {
+        pthread_cond_broadcast(&player->callback_idle);
+    }
+    pthread_mutex_unlock(&player->lock);
+}
 
 /*
  * Starts playback exactly once.
@@ -125,11 +156,13 @@ smp_player *smp_player_create(const smp_video_plane *plane) {
     }
 
     pthread_mutex_init(&player->lock, NULL);
+    pthread_cond_init(&player->callback_idle, NULL);
 
     /* The uid argument names the pipeline instance; NULL lets libplayerAPIs pick one. */
     player->api = smp_api_create(NULL);
     if (player->api == NULL) {
         fprintf(stderr, "[smp] cannot create StarfishMediaAPIs\n");
+        pthread_cond_destroy(&player->callback_idle);
         pthread_mutex_destroy(&player->lock);
         free(player);
         return NULL;
@@ -142,6 +175,7 @@ void smp_player_destroy(smp_player *player) {
         return;
     }
     smp_api_destroy(player->api);
+    pthread_cond_destroy(&player->callback_idle);
     pthread_mutex_destroy(&player->lock);
     free(player);
 }
@@ -225,6 +259,21 @@ smp_feed_result smp_player_feed(smp_player *player, const void *data, size_t siz
     return result;
 }
 
+void smp_player_begin_close(smp_player *player) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 2;
+    pthread_mutex_lock(&player->lock);
+    player->closing = true;
+    while (player->callback_calls > 0) {
+        if (pthread_cond_timedwait(&player->callback_idle, &player->lock, &limit) != 0) {
+            fprintf(stderr, "[smp] closing while the pipeline is still in a callback\n");
+            break;
+        }
+    }
+    pthread_mutex_unlock(&player->lock);
+}
+
 void smp_player_push_eos(smp_player *player) {
     pthread_mutex_lock(&player->lock);
     bool send = player->loaded && !player->eos_pushed;
@@ -237,6 +286,7 @@ void smp_player_push_eos(smp_player *player) {
 }
 
 void smp_player_unload(smp_player *player) {
+    smp_player_begin_close(player);
     pthread_mutex_lock(&player->lock);
     bool loaded = player->loaded;
     bool eos_pushed = player->eos_pushed;
@@ -292,6 +342,9 @@ static void load_callback(int type, int64_t num_value, const char *str_value, vo
             pthread_mutex_lock(&player->lock);
             player->load_completed = true;
             pthread_mutex_unlock(&player->lock);
+            if (!callback_enter(player)) {
+                break;
+            }
 
             const char *media_id = smp_api_media_id(player->api);
             fprintf(stderr, "[smp @%.0fms] load completed, mediaId=%s\n", pacer_uptime_ms(),
@@ -307,8 +360,11 @@ static void load_callback(int type, int64_t num_value, const char *str_value, vo
              * at the one moment the pipeline is definitely ready. Playing an already-playing
              * pipeline is harmless.
              */
+            pthread_mutex_lock(&player->lock);
             player->play_issued = false;
+            pthread_mutex_unlock(&player->lock);
             ensure_playing(player);
+            callback_leave(player);
             break;
         }
         case SMP_EVENT_FRAMEREADY: {

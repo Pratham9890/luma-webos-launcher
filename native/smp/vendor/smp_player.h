@@ -65,6 +65,11 @@ bool smp_player_load(smp_player *player, const smp_load_params *params);
 smp_feed_result smp_player_feed(smp_player *player, const void *data, size_t size,
                                 int64_t pts_ns, int es_data);
 
+/* Call before pushing EOS for an early close, and not while holding anything the callback
+ * needs: no API call is made from the pipeline's thread once this returns. Without it a
+ * close that meets LOADCOMPLETED deadlocks. Unload does this itself as well. */
+void smp_player_begin_close(smp_player *player);
+
 /* Tells the pipeline that no more buffers are coming. Call this once the last access unit
  * has been fed and *before* waiting for ENDOFSTREAM - the pipeline has no other way to
  * know the stream finished, so without it the wait always times out and the tail of the

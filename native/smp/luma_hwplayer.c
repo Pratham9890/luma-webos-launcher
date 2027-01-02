@@ -122,6 +122,8 @@ void luma_hw_close(void *opaque) {
     LumaHW *ctx=opaque;if(!ctx)return;
     report(ctx,"Closing hardware plane");
     if(ctx->player){
+        // First: EOS and Unload can meet a pipeline callback that is calling Play.
+        smp_player_begin_close(ctx->player);
         smp_player_push_eos(ctx->player);
         smp_player_unload(ctx->player);
         smp_player_destroy(ctx->player);
